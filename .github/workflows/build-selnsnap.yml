@@ -1,0 +1,91 @@
+name: Build selnSnap
+
+on:
+  push:
+    branches: [selnsnap, main]
+    paths:
+      - 'mac/selnsnap/**'
+      - '.github/workflows/build-selnsnap.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Heartbeat
+        run: |
+          mkdir -p ci-logs
+          echo "run=$GITHUB_RUN_ID ref=$GITHUB_REF sha=$GITHUB_SHA started=$(date -u +%FT%TZ)" >> "ci-logs/selnsnap-heartbeat.log"
+          git config user.email ci@local
+          git config user.name ci
+          git add -f ci-logs/selnsnap-heartbeat.log
+          git commit -m "ci: selnsnap heartbeat $GITHUB_RUN_ID" || true
+          git push origin HEAD:refs/heads/ci-log-mac --force || echo "heartbeat push failed"
+
+      - name: Toolchain
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/ci.log") 2>&1
+          set -x
+          sw_vers -productVersion
+          uname -m
+          xcodebuild -version || true
+          swiftc --version
+
+      - name: Compile
+        working-directory: mac/selnsnap
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/ci.log") 2>&1
+          set -o pipefail
+          swiftc -O -o selnSnap selnSnap.swift 2>&1
+          echo "COMPILE_EXIT=$?"
+          ls -lh selnSnap
+          file selnSnap
+
+      - name: Selftest
+        working-directory: mac/selnsnap
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/ci.log") 2>&1
+          ./selnSnap --selftest
+
+      - name: Package
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/ci.log") 2>&1
+          set -e
+          cd mac/selnsnap
+          mkdir -p dist
+          cp selnSnap dist/
+          cp README.md dist/
+          shasum -a 256 selnSnap > dist/SHA256.txt
+          cat dist/SHA256.txt
+          cd dist && zip -q -r selnSnap-macOS.zip selnSnap README.md SHA256.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selnSnap-macOS
+          path: mac/selnsnap/dist/selnSnap-macOS.zip
+          if-no-files-found: warn
+
+      - name: Push diagnostics
+        if: always()
+        run: |
+          mkdir -p ci-logs
+          {
+            echo "run: ${GITHUB_RUN_ID}"
+            echo "ref: ${GITHUB_REF}"
+            echo "sha: ${GITHUB_SHA}"
+            echo "job status: ${{ job.status }}"
+            echo "--- log ---"
+            sed -E 's/[A-Za-z0-9+/=]{80,}/<redacted>/g' "$RUNNER_TEMP/ci.log" 2>/dev/null | tail -300
+          } > "ci-logs/selnsnap-run-${GITHUB_RUN_ID}.log"
+          cp "ci-logs/selnsnap-run-${GITHUB_RUN_ID}.log" ci-logs/selnsnap-last.log
+          git config user.email ci@local
+          git config user.name ci
+          git add -f ci-logs
+          git commit -m "ci: selnsnap diagnostics" || true
+          git push origin HEAD:refs/heads/ci-log-mac --force
