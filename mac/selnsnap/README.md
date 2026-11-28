@@ -4,8 +4,23 @@ macOS 划词即读 → 云端答题。不模拟按键、不切焦点、不置顶
 
 ## 构建
 
+**不需要本地编译**。推代码到 `selnsnap` 分支，GitHub 的 macOS runner 自动构建。
+
+1. 打开 https://github.com/Beauxu/ekkohand/actions/workflows/build-selnsnap.yml
+2. 点最新一次 run → 页面底部 Artifacts → 下载 `selnSnap-macOS.zip`
+
+产物是 arm64 + x86_64 通用二进制，最低 macOS 11。
+
+下载后解压，如果 macOS 报「无法验证开发者」：
+
 ```bash
-xcode-select --install      # 仅首次
+xattr -d com.apple.quarantine ./selnSnap
+```
+
+本地编译（可选，需要 Xcode Command Line Tools）：
+
+```bash
+xcode-select --install
 ./build.sh
 ```
 

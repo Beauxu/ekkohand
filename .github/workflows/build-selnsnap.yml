@@ -40,11 +40,18 @@ jobs:
         working-directory: mac/selnsnap
         run: |
           exec > >(tee -a "$RUNNER_TEMP/ci.log") 2>&1
-          set -o pipefail
-          swiftc -O -o selnSnap selnSnap.swift 2>&1
+          set -euo pipefail
+          # 双架构编译再 lipo 合并，最低 macOS 11 —— 不依赖 runner 的 SDK 版本
+          swiftc -O -target arm64-apple-macos11.0  -o selnSnap.arm64  selnSnap.swift
+          swiftc -O -target x86_64-apple-macos11.0 -o selnSnap.x86_64 selnSnap.swift
+          lipo -create -output selnSnap selnSnap.arm64 selnSnap.x86_64
+          rm -f selnSnap.arm64 selnSnap.x86_64
+          codesign -s - -f --timestamp=none selnSnap || echo "ad-hoc 签名跳过"
+          codesign -dv selnSnap 2>&1 | head -5 || true
           echo "COMPILE_EXIT=$?"
           ls -lh selnSnap
           file selnSnap
+          lipo -info selnSnap
 
       - name: Selftest
         working-directory: mac/selnsnap
