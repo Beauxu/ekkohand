@@ -75,6 +75,39 @@ EKKO_SILENT=1 \
 底层就是 `POST {EKKO_URL}/api/studio/chat-run/runs`
 body `{"session_id": "...", "input": "题干"}`，同步返回 `{ok,status,output}`。
 
+## MCP 模式（给 agent 用）
+
+`./selnSnap --mcp` 起一个 MCP server，把「读选区」暴露成工具。
+agent 自己来拉题，而不是你写脚本往会话里推文本。
+
+| 工具 | 作用 |
+|---|---|
+| `selection_read` | 立刻返回当前选区 |
+| `selection_wait` | 阻塞等待下一次新划词（默认 25s，长轮询） |
+| `push_question` | 把文本投进 Ekko 会话并取回答案（需 `EKKO_URL`/`EKKO_TOKEN`） |
+
+```bash
+MCP_PORT=8766 MCP_KEY=你的口令 ./selnSnap --mcp
+```
+
+- 端点：`POST http://127.0.0.1:8766/mcp`（JSON-RPC 2.0，streamable-http 风格）
+- 鉴权：`MCP_KEY` 为空则不校验；非空则要求 `x-mcp-key: <key>` 或 `Bearer <key>`
+- 健康检查：`GET /health`
+
+自测：
+
+```bash
+curl -s -X POST http://127.0.0.1:8766/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -s -X POST http://127.0.0.1:8766/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"selection_wait","arguments":{"timeout_s":30}}}'
+```
+
+MCP 模式下划词**不会自动上行**，只入队等 agent 拉取。
+
 ## 运行
 
 ```bash

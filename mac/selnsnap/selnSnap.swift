@@ -193,7 +193,9 @@ func readSelection(_ el: AXUIElement) -> String? {
 
 // ─────────────────────────── 上行目标 ───────────────────────────
 // EKKO_URL 有值 → 投递进 Ekko 会话（同步返回）；否则走 LLM_BASE 直连模型
-func askEkko(_ q: String) -> String {
+func askEkko(_ q: String, session: String? = nil) -> String {
+    if EKKO_URL.isEmpty { return "未配置 EKKO_URL" }
+    let sess = (session?.isEmpty == false) ? session! : EKKO_SESSION
     guard let url = URL(string: EKKO_URL.hasSuffix("/") ? EKKO_URL + "api/studio/chat-run/runs"
                                                        : EKKO_URL + "/api/studio/chat-run/runs") else {
         return "EKKO_URL 不合法"
@@ -203,7 +205,7 @@ func askEkko(_ q: String) -> String {
     req.timeoutInterval = Double(EKKO_TIMEOUT)
     req.setValue("Bearer " + EKKO_TOKEN, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    let body: [String: Any] = ["session_id": EKKO_SESSION, "input": q]
+    let body: [String: Any] = ["session_id": sess, "input": q]
     req.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
 
     let sem = DispatchSemaphore(value: 0)
@@ -343,7 +345,238 @@ final class AnswerStore {
     }
 }
 
+// ─────────────────────────── MCP server ───────────────────────────
+// 把「读选区」做成 MCP 工具，agent 自己来调，不再靠 token 往会话里推文本。
+let MCP_PORT = UInt16(env("MCP_PORT", "8766")) ?? 8766
+let MCP_KEY = env("MCP_KEY")           // 留空 = 不校验（仅建议在 localhost/内网）
+var MCP_ON = false
+
+final class SelectionBox {
+    private let cond = NSCondition()
+    private var text = ""
+    private var seq: UInt64 = 0
+
+    func push(_ t: String) {
+        cond.lock(); text = t; seq &+= 1; cond.broadcast(); cond.unlock()
+    }
+    func read() -> (UInt64, String) {
+        cond.lock(); defer { cond.unlock() }
+        return (seq, text)
+    }
+    func wait(after: UInt64, timeout: Double) -> (UInt64, String)? {
+        cond.lock(); defer { cond.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while seq <= after {
+            if !cond.wait(until: deadline) {
+                return seq > after ? (seq, text) : nil
+            }
+        }
+        return (seq, text)
+    }
+}
+let selBox = SelectionBox()
+
+struct HTTPReq {
+    var method = ""
+    var path = ""
+    var headers: [String: String] = [:]
+    var body = Data()
+
+    static func parse(_ buf: Data) -> HTTPReq? {
+        guard let sep = buf.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        guard let head = String(data: buf.subdata(in: 0..<sep.lowerBound), encoding: .utf8) else { return nil }
+        var lines = head.components(separatedBy: "\r\n")
+        guard !lines.isEmpty else { return nil }
+        let first = lines.removeFirst().components(separatedBy: " ")
+        guard first.count >= 2 else { return nil }
+        var r = HTTPReq()
+        r.method = first[0]
+        r.path = first[1].components(separatedBy: "?")[0]
+        for line in lines {
+            guard let c = line.firstIndex(of: ":") else { continue }
+            let k = String(line[line.startIndex..<c]).lowercased()
+            let v = String(line[line.index(after: c)...]).trimmingCharacters(in: .whitespaces)
+            r.headers[k] = v
+        }
+        let len = Int(r.headers["content-length"] ?? "0") ?? 0
+        let start = sep.upperBound
+        if buf.count - start < len { return nil }
+        r.body = buf.subdata(in: start..<(start + len))
+        return r
+    }
+}
+
+final class MCPServer {
+    private var listener: NWListener?
+
+    func start() {
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            guard let port = NWEndpoint.Port(rawValue: MCP_PORT) else { return }
+            let l = try NWListener(using: params, on: port)
+            l.newConnectionHandler = { [weak self] conn in
+                conn.start(queue: .global())
+                self?.read(conn, buffered: Data())
+            }
+            l.start(queue: .global())
+            listener = l
+            log("MCP 就绪: POST http://127.0.0.1:\(MCP_PORT)/mcp  （鉴权:\(MCP_KEY.isEmpty ? "关" : "开")）")
+        } catch {
+            log("MCP 启动失败: \(error)")
+        }
+    }
+
+    private func read(_ conn: NWConnection, buffered: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, err in
+            var buf = buffered
+            if let d = data { buf.append(d) }
+            if let req = HTTPReq.parse(buf) {
+                self?.respond(conn, req)
+                return
+            }
+            if isDone || err != nil || buf.count > 4 * 1024 * 1024 { conn.cancel(); return }
+            self?.read(conn, buffered: buf)
+        }
+    }
+
+    private func send(_ conn: NWConnection, _ code: Int, _ ctype: String, _ body: String) {
+        let data = Data(body.utf8)
+        let head = "HTTP/1.1 \(code) \(code == 200 ? "OK" : code == 202 ? "Accepted" : "Error")\r\n"
+            + "Content-Type: \(ctype)\r\n"
+            + "Content-Length: \(data.count)\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(data)
+        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    private func tools() -> [[String: Any]] {
+        [
+            [
+                "name": "selection_read",
+                "description": "读取用户在这台 Mac 上当前划选的文字（浏览器/任意 App）。不改变焦点、不产生键盘事件。",
+                "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+            ],
+            [
+                "name": "selection_wait",
+                "description": "阻塞等待用户下一次新的划选，最多 timeout_s 秒。适合长轮询：划词即触发。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": ["timeout_s": ["type": "number", "description": "最长等待秒数，默认 25"]],
+                    "additionalProperties": false,
+                ],
+            ],
+            [
+                "name": "push_question",
+                "description": "把题目文本投递进 Ekko 会话并同步取回答案（需要配置 EKKO_URL / EKKO_TOKEN）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "text": ["type": "string", "description": "题目或要给会话的内容"],
+                        "session_id": ["type": "string", "description": "可选，覆盖默认会话"],
+                    ],
+                    "required": ["text"],
+                    "additionalProperties": false,
+                ],
+            ],
+        ]
+    }
+
+    private func call(_ name: String, _ args: [String: Any]) -> (String, Bool) {
+        switch name {
+        case "selection_read":
+            let (_, t) = selBox.read()
+            if t.isEmpty { return ("当前没有选区。请先在页面上划选文字。", false) }
+            return (t, false)
+        case "selection_wait":
+            let timeout = (args["timeout_s"] as? Double) ?? 25
+            let start = selBox.read().0
+            if let (_, t) = selBox.wait(after: start, timeout: timeout) { return (t, false) }
+            return ("等待 \(Int(timeout))s 超时，期间没有新的选区。", false)
+        case "push_question":
+            guard let text = args["text"] as? String, !text.isEmpty else {
+                return ("缺少 text 参数", true)
+            }
+            let out = askEkko(text, session: args["session_id"] as? String)
+            return (out.isEmpty ? "会话无返回" : out, out.isEmpty)
+        default:
+            return ("未知工具: \(name)", true)
+        }
+    }
+
+    private func dispatch(_ method: String, _ params: [String: Any]) -> [String: Any]? {
+        switch method {
+        case "initialize":
+            return [
+                "protocolVersion": "2025-06-18",
+                "capabilities": ["tools": ["listChanged": false]],
+                "serverInfo": ["name": "selnSnap", "version": "1.1.0"],
+            ]
+        case "ping":
+            return [:]
+        case "tools/list":
+            return ["tools": tools()]
+        case "tools/call":
+            let name = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (text, isErr) = call(name, args)
+            return ["content": [["type": "text", "text": text]], "isError": isErr]
+        default:
+            return nil
+        }
+    }
+
+    private func respond(_ conn: NWConnection, _ req: HTTPReq) {
+        if !MCP_KEY.isEmpty {
+            let given = req.headers["x-mcp-key"]
+                ?? (req.headers["authorization"] ?? "").replacingOccurrences(of: "Bearer ", with: "")
+            if given != MCP_KEY { send(conn, 401, "application/json", #"{"error":"unauthorized"}"#); return }
+        }
+        if req.method == "GET" {
+            if req.path == "/health" || req.path == "/mcp" {
+                send(conn, 200, "application/json", #"{"ok":true,"server":"selnSnap","tools":3}"#)
+            } else {
+                send(conn, 404, "application/json", #"{"error":"not found"}"#)
+            }
+            return
+        }
+        guard req.method == "POST" else { send(conn, 405, "application/json", #"{"error":"method"}"#); return }
+        guard let any = try? JSONSerialization.jsonObject(with: req.body),
+              let obj = any as? [String: Any] else {
+            send(conn, 400, "application/json",
+                 #"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#)
+            return
+        }
+        // 通知（无 id）：不回体
+        guard let id = obj["id"], let method = obj["method"] as? String else {
+            send(conn, 202, "application/json", "")
+            return
+        }
+        let params = obj["params"] as? [String: Any] ?? [:]
+        var envelope: [String: Any] = ["jsonrpc": "2.0", "id": id]
+        if let result = dispatch(method, params) {
+            envelope["result"] = result
+        } else {
+            envelope["error"] = ["code": -32601, "message": "method not found: \(method)"]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: envelope),
+              let json = String(data: data, encoding: .utf8) else {
+            send(conn, 500, "application/json", #"{"error":"encode"}"#)
+            return
+        }
+        let accept = req.headers["accept"] ?? ""
+        if accept.contains("text/event-stream") && !accept.contains("application/json") {
+            send(conn, 200, "text/event-stream", "event: message\ndata: \(json)\n\n")
+        } else {
+            send(conn, 200, "application/json", json)
+        }
+    }
+}
+
 let store = AnswerStore()
+let mcpServer = MCPServer()
 
 // ─────────────────────────── 主管线 ───────────────────────────
 func pipeline(source: String) {
@@ -362,6 +595,12 @@ func pipeline(source: String) {
     lastHash = h
     lastTime = now
     stateLock.unlock()
+
+    selBox.push(text)
+    if MCP_ON {
+        log("[\(source)] 选区入队 \(text.count)字（等 MCP 拉取）")
+        return
+    }
 
     if DUMP_ONLY {
         print("[\(source)] 取到 \(text.count) 字:")
@@ -494,6 +733,9 @@ if args.contains("--diag") {
     DIAG = true
     DUMP_ONLY = true
 }
+if args.contains("--mcp") {
+    MCP_ON = true
+}
 
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
 if !EKKO_URL.isEmpty {
@@ -503,14 +745,20 @@ if !EKKO_URL.isEmpty {
 }
 
 _ = ensureTrusted()
-if !DUMP_ONLY {
+if !DUMP_ONLY && !MCP_ON {
     store.startServer()
+}
+if MCP_ON {
+    mcpServer.start()
 }
 installMouseMonitor()
 installPoller()
 if DUMP_ONLY {
     print("探针模式：只打印，不上行，不开 HTTP。划词后看这里。Ctrl-C 退出。")
     fflush(stdout)
+} else if MCP_ON {
+    log("MCP 模式就绪。工具：selection_read / selection_wait / push_question")
+    log("探测：curl -s -X POST http://127.0.0.1:\(MCP_PORT)/mcp -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'")
 } else {
     log("就绪。白名单不设，只认选区。Ctrl-C 退出。")
     log("触发路径：\(POLL_MS > 0 ? "轮询 \(POLL_MS)ms" : "仅事件监听")")
