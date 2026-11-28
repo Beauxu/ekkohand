@@ -17,11 +17,16 @@ xcode-select --install      # 仅首次
 ## 探针（开考前必做）
 
 ```bash
-./selnSnap --dump
+./selnSnap --dump --watch
 ```
 
-- 打印 `SELECTION[n]: …` → 取词可用
-- 打印 `SELECTION: <空>` → 该控件不暴露 AXSelectedText，这条路死
+终端会等你划词，每次松手打印一次读到的文本，不上行、不开端口。
+
+- 打印 `[mouseup] 取到 42 字: …` → 取词可用
+- 一直没有任何输出 → 该控件不暴露 AXSelectedText
+
+一次性版 `./selnSnap --dump` 读的是「此刻焦点控件」，
+你一旦点终端焦点就跑了，基本读不到东西——别用它下判断。
 
 若为空，依次尝试：
 

@@ -40,6 +40,9 @@ let POLL_MS = Int(env("POLL_MS", "0")) ?? 0          // 0 = 关闭轮询
 let SPEAK = env("SPEAK", "0") == "1"
 let PORT = UInt16(env("PORT", "8765")) ?? 8765
 
+// --dump --watch：只打印选区，不上行。开考前探针专用。
+var DUMP_ONLY = false
+
 let OUT_DIR = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("selnSnap")
 let OUT_FILE = OUT_DIR.appendingPathComponent("answers.jsonl")
 
@@ -263,6 +266,14 @@ func pipeline(source: String) {
     lastTime = now
     stateLock.unlock()
 
+    if DUMP_ONLY {
+        print("[\(source)] 取到 \(text.count) 字:")
+        print(text)
+        print("----")
+        fflush(stdout)
+        return
+    }
+
     log("[\(source)] \(text.count)字 上行")
     let ans = askCloud(text)
     if ans.isEmpty { log("[\(source)] 云端口返回空"); return }
@@ -357,8 +368,9 @@ let args = CommandLine.arguments
 if args.contains("--selftest") {
     exit(selftest())
 }
-if args.contains("--dump") {
-    // 探针：读当前选区并打印，不上行。用于开考前验证能否取到词。
+// 一次性探针：读此刻焦点控件。注意——点终端会切走焦点，结果可能为空。
+// 想边划边看，用 --dump --watch。
+if args.contains("--dump") && !args.contains("--watch") {
     if let el = systemFocusedElement(), let s = readSelection(el) {
         print("SELECTION[\(s.count)]: \(s)")
         exit(0)
@@ -366,12 +378,22 @@ if args.contains("--dump") {
     print("SELECTION: <空> —— 该控件不暴露 AXSelectedText")
     exit(1)
 }
+if args.contains("--dump") && args.contains("--watch") {
+    DUMP_ONLY = true
+}
 
 _ = ensureTrusted()
-store.startServer()
+if !DUMP_ONLY {
+    store.startServer()
+}
 installMouseMonitor()
 installPoller()
-log("就绪。白名单不设，只认选区。Ctrl-C 退出。")
+if DUMP_ONLY {
+    print("探针模式：只打印，不上行，不开 HTTP。划词后看这里。Ctrl-C 退出。")
+    fflush(stdout)
+} else {
+    log("就绪。白名单不设，只认选区。Ctrl-C 退出。")
+}
 
 // 首次启动时给当前前台 App 挂一次通知；切换 App 后可重跑
 installAXObserver()
