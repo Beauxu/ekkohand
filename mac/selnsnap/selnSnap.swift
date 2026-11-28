@@ -42,6 +42,8 @@ let PORT = UInt16(env("PORT", "8765")) ?? 8765
 
 // --dump --watch：只打印选区，不上行。开考前探针专用。
 var DUMP_ONLY = false
+// --diag：逐层打印权限/前台App/焦点控件/属性支持，鼠标松开必打一行
+var DIAG = false
 
 let OUT_DIR = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("selnSnap")
 let OUT_FILE = OUT_DIR.appendingPathComponent("answers.jsonl")
@@ -83,6 +85,50 @@ func fnv1a(_ s: String) -> UInt64 {
         h = h &* 0x0000_0100_0000_01b3
     }
     return h
+}
+
+// ─────────────────────────── 诊断 ───────────────────────────
+func attrString(_ el: AXUIElement, _ key: String) -> String? {
+    var v: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, key as CFString, &v) == .success,
+       let s = v as? String { return s }
+    return nil
+}
+
+func axAttrNames(_ el: AXUIElement) -> [String] {
+    var names: CFArray?
+    if AXUIElementCopyAttributeNames(el, &names) == .success,
+       let arr = names as? [String] { return arr }
+    return []
+}
+
+func diagnose(source: String) {
+    print("── diag \(source) \(Date().description(with: .current))")
+    print("   AXIsProcessTrusted = \(AXIsProcessTrusted())")
+    if let app = NSWorkspace.shared.frontmostApplication {
+        print("   frontmost = \(app.localizedName ?? "?") pid=\(app.processIdentifier)")
+    }
+    guard let el = systemFocusedElement() else {
+        print("   focusedElement = nil  ← 读不到焦点元素")
+        fflush(stdout)
+        return
+    }
+    print("   role = \(attrString(el, kAXRoleAttribute) ?? "?")"
+          + " subrole = \(attrString(el, kAXSubroleAttribute) ?? "?")")
+    let names = axAttrNames(el)
+    print("   attrs = \(names.count) 项")
+    print("   has AXSelectedText = \(names.contains(kAXSelectedTextAttribute))")
+    print("   has AXSelectedTextMarkerRange = \(names.contains("AXSelectedTextMarkerRange"))")
+    let sel = readSelection(el)
+    if let s = sel {
+        print("   selection = \(s.count) 字: \(s.prefix(60))")
+    } else {
+        print("   selection = <空/nil>")
+    }
+    if names.count > 0 && names.count <= 30 {
+        print("   属性列表: \(names.joined(separator: " | "))")
+    }
+    fflush(stdout)
 }
 
 // ─────────────────────────── 取词 ───────────────────────────
@@ -317,7 +363,11 @@ func installMouseMonitor() {
     let mask: NSEvent.EventTypeMask = [.leftMouseUp]
     let token = NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in
         workQueue.asyncAfter(deadline: .now() + 0.06) {
-            pipeline(source: "mouseup")
+            if DIAG {
+                diagnose(source: "mouseup")
+            } else {
+                pipeline(source: "mouseup")
+            }
         }
     }
     if token == nil {
@@ -381,6 +431,12 @@ if args.contains("--dump") && !args.contains("--watch") {
 if args.contains("--dump") && args.contains("--watch") {
     DUMP_ONLY = true
 }
+if args.contains("--diag") {
+    DIAG = true
+    DUMP_ONLY = true
+}
+
+log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
 
 _ = ensureTrusted()
 if !DUMP_ONLY {
