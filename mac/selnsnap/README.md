@@ -35,19 +35,24 @@ xcode-select --install
 ./selnSnap --dump --watch
 ```
 
-终端会等你划词，每次松手打印一次读到的文本，不上行、不开端口。
+终端会等你划词，每次读到新选区打印一次，不上行、不开端口。
 
-- 打印 `[mouseup] 取到 42 字: …` → 取词可用
+- 打印 `[poll] 取到 42 字: …` → 取词可用
 - 一直没有任何输出 → 该控件不暴露 AXSelectedText
 
 一次性版 `./selnSnap --dump` 读的是「此刻焦点控件」，
 你一旦点终端焦点就跑了，基本读不到东西——别用它下判断。
 
-若为空，依次尝试：
+**事件层已知问题**：部分 macOS（15/26）与 Chrome 组合下，
+`NSEvent.addGlobalMonitorForEvents` 返回了 token 但从不派发鼠标事件，
+而 AX 属性读取完全正常。因此轮询是默认主路（`POLL_MS=250`），
+事件监听只作加速，不承担正确性。要纯事件模式显式 `POLL_MS=0`。
+
+若轮询也为空，依次尝试：
 
 1. Chrome 加 `--force-renderer-accessibility` 重启
 2. 换 Safari 打开同一页面（WebKit 的 AX 暴露最完整）
-3. `POLL_MS=150 ./selnSnap` 开轮询
+3. 页面在 iframe 里 → 焦点可能落在子 frame，`--diag` 看 role
 
 ## 运行
 

@@ -36,7 +36,7 @@ let LLM_MODEL = env("LLM_MODEL", "gpt-4o-mini")
 let MIN_CHARS = Int(env("MIN_CHARS", "8")) ?? 8
 let MAX_CHARS = Int(env("MAX_CHARS", "3000")) ?? 3000
 let DEDUPE_WINDOW = Double(env("DEDUPE_SEC", "20")) ?? 20.0
-let POLL_MS = Int(env("POLL_MS", "0")) ?? 0          // 0 = 关闭轮询
+var POLL_MS = Int(env("POLL_MS", "250")) ?? 250          // 0 = 关闭轮询；默认 250，事件层坏时兜底
 let SPEAK = env("SPEAK", "0") == "1"
 let PORT = UInt16(env("PORT", "8765")) ?? 8765
 
@@ -371,7 +371,11 @@ func installMouseMonitor() {
         }
     }
     if token == nil {
-        log("全局鼠标监听挂不上——检查辅助功能授权")
+        log("全局鼠标监听挂不上——检查辅助功能/输入监控授权")
+        if POLL_MS == 0 {
+            POLL_MS = 250
+            log("自动降级：轮询 250ms 接管")
+        }
     } else {
         log("鼠标监听已挂（主路径）")
     }
@@ -449,6 +453,7 @@ if DUMP_ONLY {
     fflush(stdout)
 } else {
     log("就绪。白名单不设，只认选区。Ctrl-C 退出。")
+    log("触发路径：\(POLL_MS > 0 ? "轮询 \(POLL_MS)ms" : "仅事件监听")")
 }
 
 // 首次启动时给当前前台 App 挂一次通知；切换 App 后可重跑
