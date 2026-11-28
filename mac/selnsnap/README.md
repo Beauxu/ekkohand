@@ -54,6 +54,27 @@ xcode-select --install
 2. 换 Safari 打开同一页面（WebKit 的 AX 暴露最完整）
 3. 页面在 iframe 里 → 焦点可能落在子 frame，`--diag` 看 role
 
+## 接 Ekko 会话（替代直连模型）
+
+设 `EKKO_URL` 后，划选的题会直接投进你的 Ekko 会话里答题，不再走 `LLM_BASE`。
+
+```bash
+EKKO_URL="https://你的域名/ai" \
+EKKO_TOKEN="$(cat ~/selnSnap/ekko.token)" \
+EKKO_SESSION="你的会话id" \
+EKKO_SILENT=1 \
+./selnSnap
+```
+
+- `EKKO_URL`：Web UI 根地址，不带尾斜杠也行
+- `EKKO_TOKEN`：登录 Web UI 后，DevTools → Application → Local Storage → `hermes_api_key`
+- `EKKO_SESSION`：目标会话 id，在会话 URL 里能看到
+- `EKKO_SILENT=1`：只投递，答案只在会话里看，不落 `answers.jsonl`
+- `EKKO_TIMEOUT`：默认 180 秒
+
+底层就是 `POST {EKKO_URL}/api/studio/chat-run/runs`
+body `{"session_id": "...", "input": "题干"}`，同步返回 `{ok,status,output}`。
+
 ## 运行
 
 ```bash

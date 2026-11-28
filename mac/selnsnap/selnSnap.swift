@@ -33,6 +33,13 @@ func env(_ k: String, _ d: String = "") -> String {
 let LLM_BASE = env("LLM_BASE", "https://api.openai.com/v1")
 let LLM_KEY = env("LLM_KEY")
 let LLM_MODEL = env("LLM_MODEL", "gpt-4o-mini")
+
+// Ekko 会话投递（优先于 LLM_BASE）
+let EKKO_URL = env("EKKO_URL")                    // 例 https://host/ai 或 http://192.168.1.9:8080
+let EKKO_TOKEN = env("EKKO_TOKEN")                // 浏览器 localStorage.hermes_api_key
+let EKKO_SESSION = env("EKKO_SESSION", "exam")    // 目标会话 id
+let EKKO_TIMEOUT = Int(env("EKKO_TIMEOUT", "180")) ?? 180
+let EKKO_SILENT = env("EKKO_SILENT", "0") == "1"  // 1 = 只投递，不落盘答案
 let MIN_CHARS = Int(env("MIN_CHARS", "8")) ?? 8
 let MAX_CHARS = Int(env("MAX_CHARS", "3000")) ?? 3000
 let DEDUPE_WINDOW = Double(env("DEDUPE_SEC", "20")) ?? 20.0
@@ -184,9 +191,53 @@ func readSelection(_ el: AXUIElement) -> String? {
     return nil
 }
 
+// ─────────────────────────── 上行目标 ───────────────────────────
+// EKKO_URL 有值 → 投递进 Ekko 会话（同步返回）；否则走 LLM_BASE 直连模型
+func askEkko(_ q: String) -> String {
+    guard let url = URL(string: EKKO_URL.hasSuffix("/") ? EKKO_URL + "api/studio/chat-run/runs"
+                                                       : EKKO_URL + "/api/studio/chat-run/runs") else {
+        return "EKKO_URL 不合法"
+    }
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = Double(EKKO_TIMEOUT)
+    req.setValue("Bearer " + EKKO_TOKEN, forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    let body: [String: Any] = ["session_id": EKKO_SESSION, "input": q]
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
+
+    let sem = DispatchSemaphore(value: 0)
+    var result = ""
+    let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        defer { sem.signal() }
+        if let err = err { log("ekko: \(err.localizedDescription)"); return }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let data = data, let s = String(data: data, encoding: .utf8) else { return }
+        if code != 200 {
+            log("ekko HTTP \(code): \(s.prefix(160))")
+            result = "HTTP \(code)"
+            return
+        }
+        guard let any = try? JSONSerialization.jsonObject(with: data),
+              let obj = any as? [String: Any] else {
+            log("ekko: 返回非 JSON"); result = "非 JSON"; return
+        }
+        let status = obj["status"] as? String ?? "?"
+        let runId = obj["run_id"] as? String ?? "-"
+        if let out = obj["output"] as? String {
+            result = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        log("ekko run \(runId) status=\(status) out=\(result.count)字")
+    }
+    task.resume()
+    _ = sem.wait(timeout: .now() + Double(EKKO_TIMEOUT) + 5)
+    return result
+}
+
 // ─────────────────────────── 云端 ───────────────────────────
 func askCloud(_ q: String) -> String {
-    if LLM_KEY.isEmpty { return "未配置密钥" }
+    if !EKKO_URL.isEmpty { return askEkko(q) }
+    if LLM_KEY.isEmpty { return "未配置上行目标" }
     guard let url = URL(string: LLM_BASE + "/chat/completions") else { return "" }
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
@@ -320,10 +371,14 @@ func pipeline(source: String) {
         return
     }
 
-    log("[\(source)] \(text.count)字 上行")
+    log("[\(source)] \(text.count)字 上行 → \(EKKO_URL.isEmpty ? "LLM" : "ekko/\(EKKO_SESSION)")")
     let ans = askCloud(text)
-    if ans.isEmpty { log("[\(source)] 云端口返回空"); return }
-    log("[\(source)] 答案: \(ans)")
+    if ans.isEmpty { log("[\(source)] 上行无返回"); return }
+    if EKKO_URL.isEmpty { log("[\(source)] 答案: \(ans)") }
+    if EKKO_SILENT {
+        log("[\(source)] 静默投递完成（答案只在会话里看）")
+        return
+    }
     store.put(ans, question: text)
 }
 
@@ -441,6 +496,11 @@ if args.contains("--diag") {
 }
 
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
+if !EKKO_URL.isEmpty {
+    log("上行目标 = EKKO \(EKKO_URL)  会话=\(EKKO_SESSION)  token=\(EKKO_TOKEN.isEmpty ? "缺失" : "\(EKKO_TOKEN.count)字符")")
+} else {
+    log("上行目标 = LLM \(LLM_BASE)  model=\(LLM_MODEL)  key=\(LLM_KEY.isEmpty ? "缺失" : "已配置")")
+}
 
 _ = ensureTrusted()
 if !DUMP_ONLY {
