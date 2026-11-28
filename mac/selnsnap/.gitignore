@@ -1,0 +1,5 @@
+selnSnap
+*.o
+out/
+*.log
+answers.jsonl
