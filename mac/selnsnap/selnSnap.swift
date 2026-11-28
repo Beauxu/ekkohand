@@ -740,7 +740,8 @@ let AGENT_PLIST = URL(fileURLWithPath: NSHomeDirectory())
 /// 这是 setproctitle 的 macOS 等价物，ps 读的就是这块内存。
 func maskArgv(_ fake: String) {
     guard !fake.isEmpty else { return }
-    guard let argv = _NSGetArgv()?.pointee else { return }
+    // CommandLine.unsafeArgv 就是 exec 时那块连续内存，改它 ps 立刻变脸
+    let argv = CommandLine.unsafeArgv
     guard let a0 = argv[0] else { return }
     let cap = strlen(a0)
     guard cap > 0 else { return }
