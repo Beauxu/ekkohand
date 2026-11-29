@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.0\n")
+    print(" 版本: 2026-11-29  build v0.7.1\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1556,9 +1556,13 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     private func rebuild() {
         if page > pages - 1 { page = pages - 1 }
         if page < 0 { page = 0 }
+        // 所有按钮一律压在左端：⌖ → ◀ → ▶，右端只放答案，不放任何按钮
         var ids: [NSTouchBarItem.Identifier] = []
-        // 左端固定「⌖」：整页模式下唯一的触发器，页面零感知
         if PAGE_MODE { ids.append(Self.idRead) }
+        if pages > 1 {
+            if page > 0 { ids.append(Self.idPrev) }
+            if page < pages - 1 { ids.append(Self.idNext) }
+        }
         let lo = page * TB_PAGE
         let hi = min(lo + TB_PAGE, entries.count)
         if lo < hi {
@@ -1566,7 +1570,6 @@ final class TBOut: NSObject, NSTouchBarDelegate {
                 ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
             }
         }
-        if page < pages - 1 { ids.append(Self.idNext) }
         bar.defaultItemIdentifiers = ids
         bar.principalItemIdentifier = nil
     }
