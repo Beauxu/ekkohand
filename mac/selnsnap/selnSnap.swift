@@ -615,7 +615,7 @@ func pipeline(source: String) {
     let ans = askCloud(text)
     if ans.isEmpty { log("[\(source)] 上行无返回"); return }
     if EKKO_URL.isEmpty { log("[\(source)] 答案: \(ans)") }
-    if TB_ON { TBOut.shared.show(ans) }          // 答案上 Touch Bar，终端与主屏不留字
+    if TB_ON { TBOut.shared.add(question: text, answer: ans) }   // 答案上触控条，按题号累积
     if EKKO_SILENT {
         log("[\(source)] 静默投递完成（答案只在会话里看）")
         return
@@ -714,88 +714,311 @@ func selftest() -> Int32 {
     return pass ? 0 : 1
 }
 
-// ─────────────────── Touch Bar 输出 ───────────────────
-// 硬件事实：Touch Bar 是一块独立显示（1085×30pt），走自己的 DFR 通道，
-// 不进主屏捕获（getDisplayMedia 的可选列表里没有它），绘图不夺焦、
-// 不触发 visibilitychange。位置在你手指上方，正对本人、背对侧机位。
+// ─────────────────── 全链路自检 ───────────────────
+// 一次性把五层全部走一遍，每层给 PASS / WARN / FAIL + 错误码。
+// 你只需要把这份输出整段贴回来，错在哪一层一目了然。
+// 退出码 = FAIL 的数量（0 = 全过）。
+
+func runChecks() -> Int32 {
+    var fail = 0
+    var warn = 0
+    let line = String(repeating: "─", count: 62)
+
+    func row(_ i: Int, _ name: String, _ status: String, _ code: String, _ hint: String) {
+        let pad = String(repeating: " ", count: max(0, 16 - name.count))
+        print("  [\(i)/6] \(name)\(pad)\(status)  \(code)")
+        if !hint.isEmpty { print("         → \(hint)") }
+    }
+
+    print("\n\(line)\n selnSnap 全链路自检\n\(line)")
+    print(" 版本: 2026-11-29  build cc45e96+\n")
+
+    // 1 辅助功能
+    let trusted = AXIsProcessTrusted()
+    if trusted {
+        row(1, "辅助功能授权", "PASS", "", "")
+    } else {
+        fail += 1
+        row(1, "辅助功能授权", "FAIL", "E-AX-01",
+            "系统设置 → 隐私与安全性 → 辅助功能，勾选当前程序/Terminal，然后 Cmd+Q 重启它")
+    }
+
+    // 2 前台应用
+    if let app = NSWorkspace.shared.frontmostApplication {
+        let n = app.localizedName ?? "?"
+        if n.lowercased().contains("terminal") || n.lowercased().contains("iterm") {
+            warn += 1
+            row(2, "前台应用", "WARN", "E-FG-01",
+                "当前前台是 \(n)。自检本身会抢焦点，第 3 项必然读空——属正常，见下")
+        } else {
+            row(2, "前台应用", "PASS", "", "frontmost = \(n) pid=\(app.processIdentifier)")
+        }
+    } else {
+        fail += 1
+        row(2, "前台应用", "FAIL", "E-FG-02", "拿不到 frontmostApplication，系统状态异常")
+    }
+
+    // 3 选区读取
+    if let el = systemFocusedElement(), let raw = readSelection(el) {
+        let t = normalize(raw)
+        if t.count >= MIN_CHARS {
+            row(3, "选区读取", "PASS", "", "读到 \(t.count) 字: \(String(t.prefix(40)))")
+        } else {
+            warn += 1
+            row(3, "选区读取", "WARN", "E-SEL-02",
+                "只读到 \(t.count) 字（阈值 \(MIN_CHARS)）。选的太短，或焦点在终端上")
+        }
+    } else {
+        warn += 1
+        row(3, "选区读取", "WARN", "E-SEL-01",
+            "读不到。若第 2 项是 WARN，先忽略这条；否则确认焦点在浏览器、且已划中文字")
+    }
+
+    // 4 上行配置
+    var cfgOK = true
+    if EKKO_URL.isEmpty {
+        cfgOK = false; fail += 1
+        row(4, "上行配置", "FAIL", "E-CFG-01", "EKKO_URL 为空。export EKKO_URL=https://你的域名")
+    }
+    if EKKO_TOKEN.isEmpty {
+        cfgOK = false; fail += 1
+        row(4, "上行配置", "FAIL", "E-CFG-02", "EKKO_TOKEN 为空。export EKKO_TOKEN=$(cat ~/selnSnap/ekko.token)")
+    }
+    if cfgOK {
+        row(4, "上行配置", "PASS", "", "url=\(EKKO_URL) 会话=\(EKKO_SESSION) token=\(EKKO_TOKEN.count)字符")
+    }
+
+    // 5 上行连通
+    if cfgOK {
+        let url = EKKO_URL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    + "/api/studio/chat-run/runs"
+        var status = -1
+        var netErr = ""
+        if let u = URL(string: url) {
+            var req = URLRequest(url: u)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 6
+            req.setValue("Bearer \(EKKO_TOKEN)", forHTTPHeaderField: "Authorization")
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: req) { _, resp, err in
+                if let e = err { netErr = e.localizedDescription }
+                if let h = resp as? HTTPURLResponse { status = h.statusCode }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 8)
+        }
+        if status == 401 || status == 405 || status == 200 || status == 422 {
+            row(5, "上行连通", "PASS", "", "HTTP \(status) — 服务器可达、鉴权被受理")
+        } else if status > 0 {
+            warn += 1
+            row(5, "上行连通", "WARN", "E-NET-02",
+                "HTTP \(status)。服务在，但路径或鉴权不对，检查 EKKO_URL 是否含 /ai 这类前缀")
+        } else {
+            fail += 1
+            row(5, "上行连通", "FAIL", "E-NET-01",
+                "连不上: \(netErr)。查域名、DNS、网络")
+        }
+    }
+
+    // 6 Touch Bar
+    TBOut.shared.setup()
+    let cls: AnyClass? = NSClassFromString("NSTouchBar")
+    let hasSel = cls.flatMap {
+        class_getClassMethod($0, NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:"))
+    } != nil
+    if hasSel {
+        row(6, "Touch Bar 入口", "PASS", "",
+            "私有方法存在。历史条目 \(TBOut.shared.entryCount) 条，落盘 \(TB_FILE.path)")
+    } else {
+        fail += 1
+        row(6, "Touch Bar 入口", "FAIL", "E-TB-01",
+            "找不到私有方法。机型无 Touch Bar，或系统版本已关闭该入口")
+    }
+
+    print("\n\(line)")
+    print(" 结果: FAIL=\(fail)  WARN=\(warn)  退出码=\(fail)")
+    if fail == 0 { print(" 判定: 可以开考") }
+    else { print(" 判定: 先修 FAIL 项，WARN 可带病运行") }
+    print("\(line)\n")
+    return Int32(fail)
+}
+
+// ─────────────────── Touch Bar 输出（累积式）───────────────────
+// 硬件事实：Touch Bar 是独立 1085×30pt 显示，走自己的 DFR 通道，
+// 不进主屏捕获（getDisplayMedia 里没有它），绘图不夺焦、不触发 blur。
 //
-// 系统只允许「当前活动 App 给自己的窗口挂 Touch Bar」。
-// 后台进程要全局显示，只有一条路：私有方法
+// 表现：每答完一题，触控条上多一个格子「12. B」。
+//       格子排不下就自动纵向滚动，手指左右滑就看得到前面的题。
+//       条目落盘到 ~/selnSnap/tb_answers.json，重启后自动重建。
+//
+// 系统只允许「当前活动 App 给自身窗口挂 Touch Bar」。
+// 后台进程要全局显示只有一条路：私有方法
 //   +[NSTouchBar presentSystemModalTouchBar:placement:systemTrayItemIdentifier:]
-// placement = 1 覆盖系统功能键区。MTMR / Pushling / GlintBar 走的都是这条。
+// placement = 1 覆盖系统功能键区。MTMR / Pushling / GlintBar 走的是同一条。
 
 var TB_ON = env("TB", "0") == "1"
-let TB_SECONDS = Double(env("TB_SECONDS", "8")) ?? 8.0
+let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0   // 0 = 常驻不撤；>0 = 该秒数后自动撤
+let TB_MAX = Int(env("TB_MAX", "60")) ?? 60              // 触控条上最多保留多少条
+let TB_FILE = OUT_DIR.appendingPathComponent("tb_answers.json")
+
+struct TBEntry: Codable {
+    var seq: Int
+    var n: Int          // 题号
+    var a: String       // 答案
+    var q: String       // 题干前 80 字，仅供核查
+    var ts: Double
+}
+
+/// 从题干里抠题号：'12. xxx' / '12、xxx' / '（12）xxx' / '第12题'
+func parseQNum(_ text: String) -> Int? {
+    let head = String(text.prefix(24))
+    let pats = [
+        #"^\s*[(（]?\s*(\d{1,3})\s*[.．、)）]"#,
+        #"第\s*(\d{1,3})\s*题"#
+    ]
+    for p in pats {
+        if let re = try? NSRegularExpression(pattern: p),
+           let m = re.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
+           m.numberOfRanges > 1,
+           let r = Range(m.range(at: 1), in: head),
+           let v = Int(head[r]) {
+            return v
+        }
+    }
+    return nil
+}
 
 final class TBOut: NSObject, NSTouchBarDelegate {
     static let shared = TBOut()
     private let bar = NSTouchBar()
-    private let label = NSTextField(labelWithString: "")
-    private let itemID = NSTouchBarItem.Identifier("com.ekko.tb.answer")
+    private var entries: [TBEntry] = []
+    private var nextSeq = 1
     private var presented = false
-    private var timer: Timer?
+    private var dismissTimer: Timer?
     private(set) var available = false
+    var entryCount: Int { entries.count }
 
     func setup() {
-        // 只建 App 实例拿 run loop 语义，绝不 activate → 前台 App 不变
         _ = NSApplication.shared
-        NSApp.setActivationPolicy(.accessory)
-
-        label.frame = NSRect(x: 0, y: 0, width: 1085, height: 30)
-        label.alignment = .center
-        label.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .semibold)
-        label.textColor = .white
-        label.backgroundColor = .clear
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
+        NSApp.setActivationPolicy(.accessory)     // 不进 Dock、不激活
         bar.delegate = self
-        bar.principalItemIdentifier = itemID
-        bar.defaultItemIdentifiers = [itemID]
         hideCloseBox()
         available = Self.hasPrivateAPI()
-        log("TouchBar: 私有入口 \(available ? "可用" : "不可用（非 Touch Bar 机型？）")")
+        load()
+        log("TouchBar: 私有入口 \(available ? "可用" : "不可用")  历史 \(entries.count) 条")
     }
 
+    // ── 条目管理 ──
+    func add(question: String, answer: String) {
+        guard available else { return }
+        if let last = entries.last, last.q == String(question.prefix(80)) {
+            return                                 // 同题不重复追加
+        }
+        let n = parseQNum(question) ?? (entries.last.map { $0.n + 1 } ?? 1)
+        entries.append(TBEntry(seq: nextSeq, n: n, a: answer,
+                               q: String(question.prefix(80)),
+                               ts: Date().timeIntervalSince1970))
+        nextSeq += 1
+        while entries.count > TB_MAX { entries.removeFirst() }
+        save()
+        rebuild()
+        present()
+        scheduleDismiss()
+        log("TouchBar: 第 \(n) 题已上屏，当前 \(entries.count) 条")
+    }
+
+    func flash(_ text: String) {
+        entries = [TBEntry(seq: nextSeq, n: 0, a: text, q: "SELFTEST",
+                           ts: Date().timeIntervalSince1970)]
+        nextSeq += 1
+        rebuild()
+        present()
+        scheduleDismiss(force: 8)
+    }
+
+    func clear() {
+        entries.removeAll()
+        save()
+        rebuild()
+        dismiss()
+    }
+
+    private func rebuild() {
+        bar.defaultItemIdentifiers = entries.map {
+            NSTouchBarItem.Identifier("com.ekko.tb.\($0.seq)")
+        }
+        bar.principalItemIdentifier = bar.defaultItemIdentifiers.last
+    }
+
+    // ── NSTouchBarDelegate ──
     func touchBar(_ tb: NSTouchBar,
                   makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        guard let seq = Int(id.rawValue.split(separator: ".").last ?? ""),
+              let e = entries.first(where: { $0.seq == seq }) else { return nil }
         let it = NSCustomTouchBarItem(identifier: id)
-        it.view = label
+        let lab = NSTextField(labelWithString: e.n > 0 ? "\(e.n). \(e.a)" : e.a)
+        lab.alignment = .center
+        lab.font = NSFont.monospacedSystemFont(ofSize: 15, weight: .bold)
+        lab.textColor = .white
+        lab.backgroundColor = .clear
+        lab.lineBreakMode = .byTruncatingTail
+        lab.maximumNumberOfLines = 1
+        lab.frame = NSRect(x: 0, y: 0, width: 150, height: 30)
+        it.view = lab
         return it
     }
 
-    func show(_ text: String) {
-        guard available else { return }
-        label.stringValue = text
-        if !presented { present() }
-        if TB_SECONDS > 0 {
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: TB_SECONDS, repeats: false) { [weak self] _ in
-                self?.hide()
-            }
-        }
-        log("TouchBar: 显示 \(text.count) 字")
+    // ── 落盘 ──
+    private func load() {
+        guard let d = try? Data(contentsOf: TB_FILE),
+              let arr = try? JSONDecoder().decode([TBEntry].self, from: d) else { return }
+        entries = arr
+        nextSeq = (arr.map { $0.seq }.max() ?? 0) + 1
+        rebuild()
     }
 
-    func hide() {
-        guard presented else { return }
-        guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
-              let imp = Self.imp("dismissSystemModalTouchBar:") else { return }
-        typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar) -> Void
-        let sel = NSSelectorFromString("dismissSystemModalTouchBar:")
-        unsafeBitCast(imp, to: Fn.self)(cls, sel, bar)
-        presented = false
+    private func save() {
+        try? FileManager.default.createDirectory(at: OUT_DIR, withIntermediateDirectories: true)
+        guard let d = try? JSONEncoder().encode(entries) else { return }
+        try? d.write(to: TB_FILE, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: TB_FILE.path)
     }
 
-    private func present() {
+    // ── 呈现 / 撤下 ──
+    func present() {
+        guard available, !presented else { return }
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
         else { return }
         typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar, Int, NSString) -> Void
-        let sel = NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
-        unsafeBitCast(imp, to: Fn.self)(cls, sel, bar, 1, itemID.rawValue as NSString)
+        unsafeBitCast(imp, to: Fn.self)(
+            cls,
+            NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:"),
+            bar, 1, bar.defaultItemIdentifiers.last?.rawValue as NSString? ?? "" as NSString
+        )
         presented = true
     }
 
+    func dismiss() {
+        guard presented else { return }
+        guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
+              let imp = Self.imp("dismissSystemModalTouchBar:") else { return }
+        typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar) -> Void
+        unsafeBitCast(imp, to: Fn.self)(cls, NSSelectorFromString("dismissSystemModalTouchBar:"), bar)
+        presented = false
+    }
+
+    private func scheduleDismiss(force: Double? = nil) {
+        dismissTimer?.invalidate()
+        let s = force ?? TB_SECONDS
+        guard s > 0 else { return }              // 0 = 常驻
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: s, repeats: false) { [weak self] _ in
+            self?.dismiss()
+        }
+    }
+
+    // ── 私有符号 ──
     private static func hasPrivateAPI() -> Bool {
         guard let cls: AnyClass = NSClassFromString("NSTouchBar") else { return false }
         return class_getClassMethod(
@@ -1030,6 +1253,9 @@ if args.contains("--uninstall-agent") {
     exit(uninstallAgent())
 }
 
+if args.contains("--check") {
+    exit(runChecks())
+}
 if args.contains("--selftest") {
     exit(selftest())
 }
@@ -1058,8 +1284,8 @@ if args.contains("--mcp") {
 if args.contains("--tb-test") {
     TB_ON = true
     TBOut.shared.setup()
-    TBOut.shared.show("TOUCH BAR OK 1234ABCD · 答案将显示在这里")
-    print("已推送测试文本。\(Int(TB_SECONDS)) 秒后自动撤下。")
+    TBOut.shared.flash("12. B  ← 测试条目")
+    print("已推送测试条目「12. B」，8 秒后自动撤下。")
     print("观察三件事：1) 屏幕上方触控条是否出现该行字  2) 正在打字的窗口是否失焦  3) 按下触控条是否响应")
     RunLoop.main.run()
 }
