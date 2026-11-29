@@ -92,6 +92,7 @@ let SYS_PROMPT = """
 // ─────────────────────────── 工具 ───────────────────────────
 let workQueue = DispatchQueue(label: "selnSnap.work", qos: .userInitiated)
 let stateLock = NSLock()
+var dragging = false          // 鼠标左键是否按住（拖选进行中）
 var lastHash: UInt64 = 0
 var lastTime: Double = 0
 
@@ -296,7 +297,8 @@ func askEkkoOnce(_ q: String, session: String? = nil) -> String {
     req.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     for (k, v) in extra { req.setValue(v, forHTTPHeaderField: k) }
-    let body: [String: Any] = ["session_id": sess, "input": q]
+    let framed = ASK_RULES + "\n---\n" + q
+    let body: [String: Any] = ["session_id": sess, "input": framed]
     req.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
 
     let sem = DispatchSemaphore(value: 0)
@@ -681,6 +683,11 @@ let mcpServer = MCPServer()
 
 // ─────────────────────────── 主管线 ───────────────────────────
 func pipeline(source: String) {
+    // 拖拽中不读：选区还在变，此刻读到的是半截文本
+    if source != "mouseup" {
+        stateLock.lock(); let d = dragging; stateLock.unlock()
+        if d { return }
+    }
     guard let el = systemFocusedElement() else { return }
     guard let raw = readSelection(el) else { return }
     let text = normalize(raw)
@@ -756,9 +763,19 @@ func installAXObserver() {
 }
 
 func installMouseMonitor() {
-    let mask: NSEvent.EventTypeMask = [.leftMouseUp]
-    let token = NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in
-        workQueue.asyncAfter(deadline: .now() + 0.06) {
+    // 按下 → 标记拖拽中，此后轮询和 AX 通知一律不触发；
+    // 松开 → 解除标记，再等 SETTLE_MS 让选区稳定，才读。
+    // 你按住左键一路拖选的过程里，题目不会被截成半段送出去。
+    let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
+    let token = NSEvent.addGlobalMonitorForEvents(matching: mask) { ev in
+        if ev.type == .leftMouseDown {
+            stateLock.lock(); dragging = true; stateLock.unlock()
+            return
+        }
+        // leftMouseUp
+        stateLock.lock(); dragging = false; stateLock.unlock()
+        let settle = Double(SETTLE_MS) / 1000.0
+        workQueue.asyncAfter(deadline: .now() + settle) {
             if DIAG {
                 diagnose(source: "mouseup")
             } else {
@@ -831,7 +848,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.5.4\n")
+    print(" 版本: 2026-11-29  build v0.6.0\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -983,7 +1000,17 @@ func runChecks() -> Int32 {
 var TB_ON = env("TB", "0") == "1"
 let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0
 let TB_LABEL_MAX = Int(env("TB_LABEL_MAX", "24")) ?? 24
-let ANSWER_MODE = env("ANSWER_MODE", "letter")   // letter|first|full   // 0 = 常驻不撤；>0 = 该秒数后自动撤
+let SETTLE_MS = Int(env("SETTLE_MS", "300")) ?? 300   // 鼠标松开后等待选区稳定的毫秒数
+let TB_PAGE = Int(env("TB_PAGE", "5")) ?? 5           // 触控条每页显示几个芯片
+let ANSWER_MODE = env("ANSWER_MODE", "letter")   // letter|first|full
+// 每次上行都带的答题规约：先定格式，再给题干。没有这条，模型会自由发挥。
+let ASK_RULES = env("ASK_RULES",
+    "【答题器】你只输出答案，不寒暄、不解释。\n"
+  + "第一行格式必须严格是：题号. 答案\n"
+  + "题号取题干开头的数字；单选题答案是一个字母；多选题按题干要求写多个字母连写；\n"
+  + "判断题写「对」或「错」；填空题按空序写答案，用「；」分隔；简答题在第一行给最简答案。\n"
+  + "第二行起如确有必要，最多一句话理由，以「——」开头；不需要就省略。\n"
+  + "不要输出 Markdown、不要加粗、不要列表符号。")   // 0 = 常驻不撤；>0 = 该秒数后自动撤
 let TB_MAX = Int(env("TB_MAX", "60")) ?? 60              // 触控条上最多保留多少条
 let TB_FILE = OUT_DIR.appendingPathComponent("tb_answers.json")
 
@@ -1028,26 +1055,35 @@ func shortAnswer(_ raw: String) -> String {
         if let nl = s.firstIndex(of: "\n") { s = String(s[s.index(after: nl)...]) }
         s = s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    // 优先抓「答案：X」
-    if ANSWER_MODE == "letter" {
-        if let r = s.range(of: "答案\\s*[:：]?\\s*([A-Da-d])", options: .regularExpression) {
-            let m = String(s[r])
-            if let c = m.last, "ABCD".contains(c) { return String(c) }
-        }
-        if let r = s.range(of: "^[\\s*#>-]*([A-D])[.、,，)）\\s]", options: .regularExpression) {
-            return String(String(s[r]).trimmingCharacters(in: CharacterSet(charactersIn: "* >-#\n")) .prefix(1))
-        }
-    }
     // 取第一行有内容的
+    var line1 = ""
     for line in s.split(separator: "\n", omittingEmptySubsequences: true) {
         var t = String(line).trimmingCharacters(in: .whitespaces)
         t = t.replacingOccurrences(of: "**", with: "")
         t = t.replacingOccurrences(of: "##", with: "")
         t = t.trimmingCharacters(in: CharacterSet(charactersIn: "*# >-"))
         if t.isEmpty { continue }
-        return String(t.prefix(TB_LABEL_MAX))
+        line1 = t
+        break
     }
-    return String(s.prefix(TB_LABEL_MAX))
+    if line1.isEmpty { return String(s.prefix(TB_LABEL_MAX)) }
+    if ANSWER_MODE == "first" { return String(line1.prefix(TB_LABEL_MAX)) }
+
+    // letter 模式：第一行形如「3. C」「3、ABD」「第3题 C」「3. 对」
+    // 先砍掉以「——」开头的理由段
+    if let cut = line1.range(of: "——") { line1 = String(line1[..<cut.lowerBound]) }
+    // 砍掉行首题号：3. / 3、/ (3) / 第3题
+    var ans = line1
+    for pat in ["^\\s*第\\s*\\d{1,3}\\s*题\\s*[:：.、]?\\s*",
+                "^\\s*[(（]\\s*\\d{1,3}\\s*[)）]\\s*[:：.、]?\\s*",
+                "^\\s*\\d{1,3}\\s*[.、．,，:：)）]\\s*"] {
+        if let r = ans.range(of: pat, options: .regularExpression) {
+            ans = String(ans[r.upperBound...]); break
+        }
+    }
+    ans = ans.trimmingCharacters(in: .whitespaces)
+    if ans.isEmpty { ans = line1 }
+    return String(ans.prefix(TB_LABEL_MAX))
 }
 
 final class TBOut: NSObject, NSTouchBarDelegate {
@@ -1099,10 +1135,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         nextSeq += 1
         while entries.count > TB_MAX { entries.removeFirst() }
         save()
-        rebuild()
+        gotoLastPage()
         _present()
         scheduleDismiss()
-        log("TouchBar: 第 \(n) 题已上屏，当前 \(entries.count) 条")
+        log("TouchBar: 第 \(n) 题已上屏，共 \(entries.count) 条，第 \(page + 1)/\(pages) 页")
     }
 
     func flash(_ text: String) {
@@ -1113,6 +1149,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         entries = [TBEntry(seq: nextSeq, n: 0, a: text, q: "SELFTEST",
                            ts: Date().timeIntervalSince1970)]
         nextSeq += 1
+        page = 0
         rebuild()
         _present()
         scheduleDismiss(force: 8)
@@ -1124,35 +1161,83 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     private func _clear() {
         entries.removeAll()
+        page = 0
         save()
         rebuild()
         _dismiss()
     }
 
+    // ── 分页 ──
+    // 系统模态触控条不会自己横向滚动，条目多了会被折叠隐藏。
+    // 所以自己分页：每页 TB_PAGE 个芯片，两头加 ◀ ▶ 手动翻。
+    private var page = 0
+    private var pages: Int { max(1, (entries.count + TB_PAGE - 1) / TB_PAGE) }
+    private static let idPrev = NSTouchBarItem.Identifier("com.ekko.tbpage.prev")
+    private static let idNext = NSTouchBarItem.Identifier("com.ekko.tbpage.next")
+
     private func rebuild() {
-        bar.defaultItemIdentifiers = entries.map {
-            NSTouchBarItem.Identifier("com.ekko.tb.\($0.seq)")
+        if page > pages - 1 { page = pages - 1 }
+        if page < 0 { page = 0 }
+        var ids: [NSTouchBarItem.Identifier] = []
+        if page > 0 { ids.append(Self.idPrev) }
+        let lo = page * TB_PAGE
+        let hi = min(lo + TB_PAGE, entries.count)
+        if lo < hi {
+            for e in entries[lo..<hi] {
+                ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
+            }
         }
-        bar.principalItemIdentifier = bar.defaultItemIdentifiers.last
+        if page < pages - 1 { ids.append(Self.idNext) }
+        bar.defaultItemIdentifiers = ids
+        bar.principalItemIdentifier = nil
+    }
+
+    func nextPage() {
+        onMain { if self.page < self.pages - 1 { self.page += 1; self.rebuild(); self._present() } }
+    }
+    func prevPage() {
+        onMain { if self.page > 0 { self.page -= 1; self.rebuild(); self._present() } }
+    }
+    private func gotoLastPage() {
+        page = pages - 1
+        rebuild()
+    }
+
+    private func arrow(_ id: NSTouchBarItem.Identifier, _ title: String,
+                       _ sel: Selector) -> NSTouchBarItem {
+        let it = NSCustomTouchBarItem(identifier: id)
+        let b = NSButton(title: title, target: self, action: sel)
+        b.bezelStyle = .rounded
+        b.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        b.frame = NSRect(x: 0, y: 0, width: 46, height: 30)
+        it.view = b
+        return it
     }
 
     // ── NSTouchBarDelegate ──
     func touchBar(_ tb: NSTouchBar,
                   makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        if id == Self.idPrev { return arrow(id, "◀", #selector(onPrev)) }
+        if id == Self.idNext { return arrow(id, "▶", #selector(onNext)) }
         guard let seq = Int(id.rawValue.split(separator: ".").last ?? ""),
               let e = entries.first(where: { $0.seq == seq }) else { return nil }
         let it = NSCustomTouchBarItem(identifier: id)
-        let lab = NSTextField(labelWithString: e.n > 0 ? "\(e.n). \(e.a)" : e.a)
+        let text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
+        let lab = NSTextField(labelWithString: text)
         lab.alignment = .center
-        lab.font = NSFont.monospacedSystemFont(ofSize: 15, weight: .bold)
+        lab.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .bold)
         lab.textColor = .white
         lab.backgroundColor = .clear
         lab.lineBreakMode = .byTruncatingTail
         lab.maximumNumberOfLines = 1
-        lab.frame = NSRect(x: 0, y: 0, width: 150, height: 30)
+        let w = max(52.0, min(150.0, Double(text.count) * 9.0 + 16))
+        lab.frame = NSRect(x: 0, y: 0, width: w, height: 30)
         it.view = lab
         return it
     }
+
+    @objc private func onPrev() { prevPage() }
+    @objc private func onNext() { nextPage() }
 
     // ── 落盘 ──
     private func load() {
@@ -1288,7 +1373,8 @@ let PERSIST_KEYS = [
     "EKKO_URL", "WB_TOKEN", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
     "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK",
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
-    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE"
+    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
+    "TB_PAGE", "SETTLE_MS", "ASK_RULES"
 ]
 
 func installAgent(fake: String) -> Int32 {
