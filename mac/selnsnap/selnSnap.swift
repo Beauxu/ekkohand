@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.3\n")
+    print(" 版本: 2026-11-29  build v0.7.4\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1002,7 +1002,8 @@ func runChecks() -> Int32 {
 
 var TB_ON = env("TB", "0") == "1"
 let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0
-let TB_PIN = env("TB_PIN", "1") != "0"     // 1=常亮（默认），0=沿用 TB_SECONDS 自动消失
+let TB_PIN = env("TB_PIN", "1") != "0"
+var signalSources: [DispatchSourceSignal] = []   // 退出时要清触控条槽位
 let TB_LABEL_MAX = Int(env("TB_LABEL_MAX", "24")) ?? 24
 let SETTLE_MS = Int(env("SETTLE_MS", "300")) ?? 300   // 鼠标松开后等待选区稳定的毫秒数
 let TB_PAGE = Int(env("TB_PAGE", "5")) ?? 5           // 触控条每页显示几个芯片
@@ -1594,6 +1595,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         b.bezelStyle = .rounded
         b.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
         b.frame = NSRect(x: 0, y: 0, width: 46, height: 30)
+        b.isBordered = true
+        b.isEnabled = true          // 显式打开：模态条在非激活 App 上可能按默认灰掉
+        b.refusesFirstResponder = true
+        b.setButtonType(.momentaryPushIn)
         it.view = b
         return it
     }
@@ -1625,9 +1630,12 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         return it
     }
 
-    @objc private func onPrev() { prevPage() }
-    @objc private func onNext() { nextPage() }
-    @objc private func onRead() { workQueue.async { pageReadAndAnswer() } }
+    @objc private func onPrev() { log("TouchBar: 点击 ◀ 上一页"); prevPage() }
+    @objc private func onNext() { log("TouchBar: 点击 ▶ 下一页"); nextPage() }
+    @objc private func onRead() {
+        log("TouchBar: 点击 ⌖ 开始读屏")
+        workQueue.async { pageReadAndAnswer() }
+    }
 
     // ── 落盘 ──
     private func load() {
@@ -1658,6 +1666,20 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     /// 常亮：前台 App 一变，系统模态条就被顶掉，这里无条件重推一次
     func reassert() { onMain { self._present(force: true) } }
+
+    /// 系统模态条是"全局唯一槽位"。上一个进程（比如 --tb-debug 跑完退出）
+    /// 没调 dismiss 就走，槽位里会留一条渲染缓存：看得见、按不动、全灰。
+    /// 启动时先无条件清一次槽位，再重推。
+    func clearSlotThenPresent() {
+        onMain {
+            self._dismiss()
+            self.presented = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                self._present(force: true)
+                log("TouchBar: 已清槽位并重推")
+            }
+        }
+    }
 
     /// 装两个定时器：2 秒看门狗（发现 presented=false 就重推）+ 60 秒心跳日志
     func startPin(_ on: Bool) {
@@ -1709,8 +1731,13 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         onMain { self._dismiss() }
     }
 
+    /// 退出路径专用：不走队列，直接在主线程清槽位
+    func dismissNow() {
+        if Thread.isMainThread { _dismiss(); return }
+        DispatchQueue.main.sync { self._dismiss() }
+    }
+
     private func _dismiss() {
-        guard presented else { return }
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("dismissSystemModalTouchBar:") else { return }
         typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar) -> Void
@@ -2025,9 +2052,14 @@ if args.contains("--tb-debug") {
     TBOut.shared.setup()
     TBOut.shared.flash("12. B  ← 触控条自检")
     TBOut.shared.startPin(TB_PIN)
-    print("  已推一条测试条目，看屏幕上方有没有出现「12. B」。20 秒后退出。")
+    print("  已推一条测试条目，看屏幕上方有没有出现「12. B」。8 秒后自动清槽位退出。")
+    print("  ★ 现在试着点一下那条「12. B」或按它，终端会打「TouchBar: 点击 …」就说明事件通。")
     fflush(stdout)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(0) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+        TBOut.shared.dismissNow()
+        print("  已清槽位，退出。")
+        exit(0)
+    }
     RunLoop.main.run()
 }
 
@@ -2053,7 +2085,7 @@ _ = ensureTrusted()
 if PAGE_MODE { TB_ON = true }
 if TB_ON { TBOut.shared.setup() }
 if PAGE_MODE {
-    TBOut.shared.present()
+    // present 交给下面的 clearSlotThenPresent：先清僵尸槽位再推，避免按不动
     log("整页模式已开：鼠标停在题上 → 点触控条左端「⌖」→ 答案落芯片")
     log("核对切块：./selnSnap --page-dump   （会把每块和 y 范围打出来）")
 }
@@ -2086,11 +2118,21 @@ NSWorkspace.shared.notificationCenter.addObserver(
 ) { _ in
     installAXObserver()
     if TB_ON {
-        // 系统模态触控条会被新前台 App 的触控条覆盖，切回来要重推
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            TBOut.shared.present()
-        }
+        // 先清掉上一个进程可能留下的僵尸条，再重推自己的
+        TBOut.shared.clearSlotThenPresent()
         TBOut.shared.startPin(TB_PIN)
+        // 退出时必须把槽位还回去，否则下一条就是灰的、按不动的
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler {
+                TBOut.shared.dismissNow()
+                print("")
+                exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { _ in
