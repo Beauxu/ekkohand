@@ -3,6 +3,7 @@ name: Build selnSnap
 on:
   push:
     branches: [selnsnap, main]
+    tags: ['selnsnap-v*']
     paths:
       - 'mac/selnsnap/**'
       - '.github/workflows/build-selnsnap.yml'
@@ -77,6 +78,15 @@ jobs:
           name: selnSnap-macOS
           path: mac/selnsnap/dist/selnSnap-macOS.zip
           if-no-files-found: warn
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/selnsnap-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: mac/selnsnap/dist/selnSnap-macOS.zip
+          body: |
+            selnSnap — macOS 划词即读 → Ekko 会话
+            下载 selnSnap-macOS.zip，解压得到 selnSnap 二进制。
 
       - name: Push diagnostics
         if: always()
