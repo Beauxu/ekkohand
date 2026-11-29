@@ -774,6 +774,8 @@ func installMouseMonitor() {
         }
         // leftMouseUp
         stateLock.lock(); dragging = false; stateLock.unlock()
+        // 整页模式只认触控条上的 ⌖，鼠标松开不做任何读取
+        guard !PAGE_MODE else { return }
         let settle = Double(SETTLE_MS) / 1000.0
         workQueue.asyncAfter(deadline: .now() + settle) {
             if DIAG {
@@ -795,6 +797,7 @@ func installMouseMonitor() {
 }
 
 func installPoller() {
+    guard !PAGE_MODE else { return }      // 整页模式不轮询，只认 ⌖
     guard POLL_MS > 0 else { return }
     let interval = Double(POLL_MS) / 1000.0
     Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
@@ -848,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.6.0\n")
+    print(" 版本: 2026-11-29  build v0.7.0\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1020,6 +1023,8 @@ struct TBEntry: Codable {
     var a: String       // 答案
     var q: String       // 题干前 80 字，仅供核查
     var ts: Double
+    var o: String? = nil   // 选项原文（截断），用于核对答的是哪个选项
+    var f: String? = nil   // 标记：? 题号是推的 / ! 重试分歧 / !回显
 }
 
 /// 从题干里抠题号：'12. xxx' / '12、xxx' / '（12）xxx' / '第12题'
@@ -1086,6 +1091,361 @@ func shortAnswer(_ raw: String) -> String {
     return String(ans.prefix(TB_LABEL_MAX))
 }
 
+// ═══════════════ PAGE_MODE：整页 AX 直读（不选字、不按键） ═══════════════
+// 场景：考试页禁止选字（CSS user-select:none）、或你不愿在录屏里留下拖选动作。
+// 做法：点触控条上的「⌖」，读此刻屏幕可见区域的全部文本，
+//       按题号切成块，取鼠标所在那一块送出去。
+// 不碰选区、不产生键盘事件、不改焦点、不滚页面。
+var PAGE_MODE = env("PAGE_MODE", "0") == "1"
+let PAGE_MIN = Int(env("PAGE_MIN_CHARS", "20")) ?? 20
+let PAGE_MAX = Int(env("PAGE_MAX_CHARS", "2500")) ?? 2500
+let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
+let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
+let ECHO_CHECK = env("ECHO_CHECK", "1") == "1"
+let TB_OPTION_MAX = Int(env("TB_OPTION_MAX", "12")) ?? 12
+let PAGE_JSONL = OUT_DIR.appendingPathComponent("answers.jsonl")
+
+/// 上行给模型看的格式约定。四个字段用 | 分隔，第二个校验用第四个（回显）。
+let PAGE_RULES = env("PAGE_RULES",
+    "【答题器·整页】你只输出一行，字段用竖线分隔，格式严格为：\n"
+  + "题号|答案|选项原文|回显\n"
+  + "例：3|C|受理后六十日内作出决定|下列关于行政复议\n"
+  + "题号=题干开头的数字；答案=单选一个字母、多选连写、判断写「对」或「错」；\n"
+  + "选项原文=你选中的那个选项的完整文字，不超过30字，判断题写「正确」或「错误」；\n"
+  + "回显=题干前12个字，原样照抄，一个字都不许改。\n"
+  + "不解释、不寒暄、不加 Markdown、不换行。")
+
+struct PageNode { let text: String; let rect: CGRect }
+
+struct PageBlock {
+    var num: Int?
+    var text: String
+    var rect: CGRect
+    var lines: [String]
+    var grade: String      // A=题号从正文读出  B=按顺序推的
+    var isMaterial: Bool
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    var pv: CFTypeRef?, sv: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pv) == .success,
+          AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sv) == .success,
+          let p = pv, let s = sv,
+          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
+    else { return nil }
+    var pt = CGPoint.zero, sz = CGSize.zero
+    guard AXValueGetValue(unsafeBitCast(p, to: AXValue.self), .cgPoint, &pt),
+          AXValueGetValue(unsafeBitCast(s, to: AXValue.self), .cgSize, &sz) else { return nil }
+    return CGRect(x: pt.x, y: pt.y, width: sz.width, height: sz.height)
+}
+
+/// 只收文字叶子节点，跳过按钮/输入框；预算上限防止大页面卡死。
+func collectPageNodes(_ el: AXUIElement, depth: Int,
+                      budget: inout Int, out: inout [PageNode]) {
+    if budget <= 0 || depth > 40 { return }
+    budget -= 1
+    let role = attrString(el, kAXRoleAttribute) ?? ""
+    if role == "AXStaticText" || role == "AXLink" || role == "AXHeading" {
+        let t = attrString(el, kAXValueAttribute)
+             ?? attrString(el, kAXTitleAttribute)
+             ?? attrString(el, kAXDescriptionAttribute) ?? ""
+        let s = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty, let f = axFrame(el), f.width > 0.5, f.height > 0.5 {
+            out.append(PageNode(text: s, rect: f))
+        }
+        return
+    }
+    if role == "AXButton" || role == "AXTextField" || role == "AXTextArea"
+        || role == "AXCheckBox" || role == "AXRadioButton" { return }
+    var cv: CFTypeRef?
+    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
+       let arr = cv as? [AXUIElement] {
+        for c in arr { collectPageNodes(c, depth: depth + 1, budget: &budget, out: &out) }
+    }
+}
+
+/// 打开中的浏览器窗口内容区。Chrome/Safari/Edge 都是 AXWebArea。
+func frontmostWebRoot() -> AXUIElement? {
+    guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    var wv: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &wv) == .success,
+          let w0 = wv else { return appEl }
+    let win = w0 as! AXUIElement
+    // 广度优先找 AXWebArea；找不到就用窗口本身
+    var queue: [AXUIElement] = [win]
+    var hops = 0
+    while !queue.isEmpty && hops < 400 {
+        hops += 1
+        let e = queue.removeFirst()
+        if attrString(e, kAXRoleAttribute) == "AXWebArea" { return e }
+        var cv: CFTypeRef?
+        if AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &cv) == .success,
+           let arr = cv as? [AXUIElement] { queue.append(contentsOf: arr.prefix(40)) }
+    }
+    return win
+}
+
+/// 把节点按阅读顺序聚成行
+func pageLines(_ nodes: [PageNode]) -> [[PageNode]] {
+    let sorted = nodes.sorted { a, b in
+        if abs(a.rect.minY - b.rect.minY) > 4 { return a.rect.minY < b.rect.minY }
+        return a.rect.minX < b.rect.minX
+    }
+    var lines: [[PageNode]] = []
+    for n in sorted {
+        if let f = lines.last?.first,
+           abs(f.rect.midY - n.rect.midY) <= max(6.0, f.rect.height * 0.6) {
+            lines[lines.count - 1].append(n)
+        } else {
+            lines.append([n])
+        }
+    }
+    return lines
+}
+
+/// 按题号切成块。无题号的行并入上一块；开头的无题号长段视为材料。
+func buildBlocks(_ lines: [[PageNode]]) -> [PageBlock] {
+    var blocks: [PageBlock] = []
+    for line in lines {
+        guard let first = line.first else { continue }
+        let t = line.map { $0.text }.joined()
+        let r = line.dropFirst().reduce(first.rect) { $0.union($1.rect) }
+        if let n = parseQNum(t) {
+            blocks.append(PageBlock(num: n, text: t, rect: r, lines: [t],
+                                    grade: "A", isMaterial: false))
+        } else if !blocks.isEmpty {
+            blocks[blocks.count - 1].text += "\n" + t
+            blocks[blocks.count - 1].rect = blocks[blocks.count - 1].rect.union(r)
+            blocks[blocks.count - 1].lines.append(t)
+        } else {
+            blocks.append(PageBlock(num: nil, text: t, rect: r, lines: [t],
+                                    grade: "?", isMaterial: false))
+        }
+    }
+    // 无题号的块：长 → 材料（不参与作答）；短 → 页眉页脚之类
+    for i in blocks.indices where blocks[i].num == nil {
+        blocks[i].isMaterial = blocks[i].text.count > 150
+    }
+    // 顺序补题号，标 B 级
+    var counter = 0
+    for i in blocks.indices {
+        if let n = blocks[i].num { counter = n }
+        else if !blocks[i].isMaterial {
+            counter += 1
+            blocks[i].num = counter
+            blocks[i].grade = "B"
+        }
+    }
+    return blocks
+}
+
+/// 鼠标当前坐标（Quartz 全局坐标，与 AX 的坐标系一致）
+func mouseQuartz() -> CGPoint? {
+    return CGEvent(source: nil)?.location
+}
+
+/// 命中判定：先看落点是否在块内；不在则取垂直最近的一块
+func hitBlock(_ blocks: [PageBlock], at p: CGPoint) -> (PageBlock?, String) {
+    var inside: [PageBlock] = []
+    for b in blocks where !b.isMaterial {
+        if b.rect.insetBy(dx: -4, dy: -4).contains(p) { inside.append(b) }
+    }
+    if inside.count == 1 { return (inside[0], "in") }
+    if inside.count > 1 {
+        // 重叠（多列布局）：取面积最小的那块
+        let best = inside.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
+        return (best, "in")
+    }
+    // 空白处：垂直最近
+    let cands = blocks.filter { !$0.isMaterial }
+    guard !cands.isEmpty else { return (nil, "?") }
+    let byY = cands.min { a, b in
+        let da = p.y < a.rect.minY ? a.rect.minY - p.y
+               : (p.y > a.rect.maxY ? p.y - a.rect.maxY : 0)
+        let db = p.y < b.rect.minY ? b.rect.minY - p.y
+               : (p.y > b.rect.maxY ? p.y - b.rect.maxY : 0)
+        return da < db
+    }
+    guard let b = byY else { return (nil, "?") }
+    let dy = p.y < b.rect.minY ? b.rect.minY - p.y
+           : (p.y > b.rect.maxY ? p.y - b.rect.maxY : 0)
+    if dy > PAGE_GAP { return (nil, "?") }          // 大段空白，不猜
+    return (b, "near")
+}
+
+/// 发送前的四道闸。任何一道不过就不给答案。
+func pageGate(_ b: PageBlock, viewport: CGRect) -> String? {
+    let n = b.text.count
+    if n < PAGE_MIN { return "!短" }
+    if n > PAGE_MAX { return "!长" }
+    let qw = ["（ ）", "（  ）", "（  ）", "( )", "下列", "关于", "正确的是",
+              "错误的是", "不属于", "属于", "应", "？", "?", "哪"]
+    if !qw.contains(where: { b.text.contains($0) }) { return "!非题" }
+    // 选项完整性：出现 A 选项就必须找到 B、C
+    let hasA = b.text.contains("A.") || b.text.contains("A、") || b.text.contains("A．")
+    if hasA {
+        let hasB = b.text.contains("B.") || b.text.contains("B、") || b.text.contains("B．")
+        let hasC = b.text.contains("C.") || b.text.contains("C、") || b.text.contains("C．")
+        if !(hasB && hasC) { return "!缺项" }
+    }
+    // 圈号选项
+    if b.text.contains("①") {
+        let c2 = b.text.contains("②"), c3 = b.text.contains("③")
+        if !(c2 && c3) { return "!缺项" }
+    }
+    // 视口裁切
+    if b.rect.minY < viewport.minY + PAGE_PAD { return "~上裁" }
+    if b.rect.maxY > viewport.maxY - PAGE_PAD { return "~下裁" }
+    return nil
+}
+
+/// 上行主体：材料块 + 本题
+func pageBody(_ blocks: [PageBlock], _ b: PageBlock) -> String {
+    var parts: [String] = []
+    if let i = blocks.firstIndex(where: { $0.rect == b.rect && $0.num == b.num }), i > 0 {
+        let prev = blocks[i - 1]
+        if prev.isMaterial { parts.append("【材料】\n" + prev.text) }
+    }
+    parts.append(b.text)
+    return parts.joined(separator: "\n\n")
+}
+
+/// 解析模型回包：题号|答案|选项|回显
+func parsePaged(_ raw: String) -> (num: Int?, ans: String, opt: String, echo: String) {
+    var s = raw.replacingOccurrences(of: "```", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let nl = s.firstIndex(of: "\n") { s = String(s[..<nl]) }
+    let f = s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    guard f.count >= 2 else {
+        return (nil, shortAnswer(raw), "", "")
+    }
+    let num = Int(f[0].trimmingCharacters(in: CharacterSet(charactersIn: "第题.、()（） ")))
+    let ans = f.count > 1 ? f[1] : ""
+    let opt = f.count > 2 ? f[2] : ""
+    let echo = f.count > 3 ? f[3] : ""
+    return (num, ans, opt, echo)
+}
+
+func stripNoise(_ s: String) -> String {
+    let bad = CharacterSet(charactersIn: " \u{3000}，。、；：？！“”‘’（）()【】《》…—·,.;:?!\"'[]<>")
+    return String(s.unicodeScalars.filter { !bad.contains($0) })
+}
+
+var lastPageShow: String = ""     // 上一次上屏的完整串，用于重试比对
+var lastPageAns: String = ""
+var lastPageHash: UInt64 = 0
+var lastPageTime: Double = 0
+
+/// 点「⌖」后执行：读屏 → 切块 → 命中 → 校验 → 上行 → 上触控条
+func pageReadAndAnswer() {
+    guard PAGE_MODE else { return }
+    guard let mp = mouseQuartz() else { return }
+    guard let root = frontmostWebRoot() else {
+        TBOut.shared.add(question: "", answer: "?", option: "读不到窗口")
+        return
+    }
+    var nodes: [PageNode] = []
+    var budget = 6000
+    collectPageNodes(root, depth: 0, budget: &budget, out: &nodes)
+    if nodes.isEmpty {
+        TBOut.shared.add(question: "", answer: "?", option: "无文本")
+        log("[page] AX 读不到文本（页面可能是 canvas 或跨域 iframe）")
+        return
+    }
+    let blocks = buildBlocks(pageLines(nodes))
+    let vf = CGDisplayBounds(CGMainDisplayID())
+    let (hit, how) = hitBlock(blocks, at: mp)
+    guard let b = hit, let n = b.num else {
+        TBOut.shared.add(question: "", answer: "?", option: "挪一下鼠标")
+        log("[page] 未命中题块 (鼠标 \(Int(mp.x)),\(Int(mp.y)))  块数=\(blocks.count)")
+        return
+    }
+    if let bad = pageGate(b, viewport: vf) {
+        TBOut.shared.add(question: "\(n).", answer: bad, option: "")
+        log("[page] 第 \(n) 题 拦截: \(bad)  长度=\(b.text.count)  命中=\(how)")
+        return
+    }
+    let body = pageBody(blocks, b)
+    let h = fnv1a(body)
+    let now = Date().timeIntervalSince1970
+    let isRetry = (h == lastPageHash && now - lastPageTime < 900)
+                || (body.prefix(40) == lastPageShow.prefix(40) && now - lastPageTime < 900)
+
+    log("[page] 第 \(n) 题 (\(b.grade)级, \(how), \(body.count)字)\(isRetry ? " 重试" : "") 上行")
+    var ask = PAGE_RULES + "\n---\n" + body
+    if isRetry { ask = PAGE_RULES + "\n这次是重试，请换一条解题路径复核。\n---\n" + body }
+    let raw = askEkko(ask)
+    if raw.isEmpty {
+        TBOut.shared.add(question: "\(n).", answer: "!", option: "无返回")
+        log("[page] 第 \(n) 题 上行无返回")
+        return
+    }
+    let (_, ans, opt, echo) = parsePaged(raw)
+    // 回显校验：模型看到的是不是我们发的那段
+    var echoOK = true
+    if ECHO_CHECK && !echo.isEmpty {
+        let want = stripNoise(String(body.prefix(24)))
+        let got = stripNoise(echo)
+        let w12 = String(want.prefix(12)), g12 = String(got.prefix(12))
+        echoOK = !w12.isEmpty && (w12 == g12 || w12.hasPrefix(g12) || g12.hasPrefix(w12))
+    }
+    // 与上一次答案比对（重试分歧）
+    var flag = ""
+    if isRetry && !lastPageAns.isEmpty && lastPageAns != ans { flag = "!" }
+    lastPageShow = body
+    lastPageAns = ans
+    lastPageHash = h
+    lastPageTime = now
+
+    if !echoOK {
+        TBOut.shared.add(question: "\(n).", answer: "\(ans)?", option: opt, flag: "!回显")
+        log("[page] 第 \(n) 题 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
+    } else {
+        TBOut.shared.add(question: "\(n).", answer: ans,
+                         option: String(opt.prefix(TB_OPTION_MAX)),
+                         flag: flag.isEmpty ? (b.grade == "B" ? "?" : "") : flag)
+    }
+
+    // 全量落盘
+    let rec: [String: Any] = [
+        "t": ISO8601DateFormatter().string(from: Date()),
+        "n": n, "grade": b.grade, "hit": how,
+        "ans": ans, "opt": opt, "echo": echo, "echo_ok": echoOK,
+        "retry": isRetry, "chars": body.count,
+        "text": body
+    ]
+    if let d = try? JSONSerialization.data(withJSONObject: rec),
+       let line = String(data: d, encoding: .utf8) {
+        try? FileManager.default.createDirectory(at: OUT_DIR, withIntermediateDirectories: true)
+        if let fh = try? FileHandle(forWritingTo: PAGE_JSONL) {
+            fh.seekToEndOfFile()
+            fh.write((line + "\n").data(using: .utf8)!)
+            fh.closeFile()
+        } else {
+            try? (line + "\n").write(to: PAGE_JSONL, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+/// 探针：把当前屏幕上的切块全部打出来，用于考前核对
+func pageDump() {
+    guard let root = frontmostWebRoot() else { print("读不到窗口"); return }
+    var nodes: [PageNode] = []
+    var budget = 6000
+    collectPageNodes(root, depth: 0, budget: &budget, out: &nodes)
+    let blocks = buildBlocks(pageLines(nodes))
+    print("节点 \(nodes.count) 个 → \(blocks.count) 块\n")
+    for (i, b) in blocks.enumerated() {
+        let tag = b.isMaterial ? "材料" : "\(b.grade)级"
+        let yy1 = Int(b.rect.minY), yy2 = Int(b.rect.maxY)
+        print("[块\(i + 1)] y=\(yy1)..\(yy2)  \(tag) \(b.text.count)字")
+        let preview = String(b.text.replacingOccurrences(of: "\n", with: " ⏎ ").prefix(110))
+        print("        " + preview)
+    }
+    fflush(stdout)
+}
+
 final class TBOut: NSObject, NSTouchBarDelegate {
     static let shared = TBOut()
 
@@ -1115,23 +1475,40 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         hideCloseBox()
         available = Self.hasPrivateAPI()
         load()
+        rebuild()          // 没有历史条目时也要把 ⌖ 摆上
         log("TouchBar: 私有入口 \(available ? "可用" : "不可用")  历史 \(entries.count) 条")
     }
 
     // ── 条目管理 ──
-    func add(question: String, answer: String) {
-        onMain { self._add(question: question, answer: answer) }
+    func add(question: String, answer: String,
+             option: String? = nil, flag: String? = nil) {
+        onMain { self._add(question: question, answer: answer,
+                           option: option, flag: flag) }
     }
 
-    private func _add(question: String, answer: String) {
+    private func _add(question: String, answer: String,
+                      option: String? = nil, flag: String? = nil) {
         guard available else { return }
+        // 同一题再点一次 = 重试：更新已有芯片，不新增
         if let last = entries.last, last.q == String(question.prefix(80)) {
-            return                                 // 同题不重复追加
+            var upd = last
+            upd.a = answer
+            upd.o = option.flatMap { $0.isEmpty ? nil : $0 }
+            upd.f = flag.flatMap { $0.isEmpty ? nil : $0 }
+            entries[entries.count - 1] = upd
+            save()
+            gotoLastPage()
+            _present()
+            scheduleDismiss()
+            log("TouchBar: 第 \(last.n) 题 更新为 \(answer)")
+            return
         }
         let n = parseQNum(question) ?? (entries.last.map { $0.n + 1 } ?? 1)
         entries.append(TBEntry(seq: nextSeq, n: n, a: answer,
                                q: String(question.prefix(80)),
-                               ts: Date().timeIntervalSince1970))
+                               ts: Date().timeIntervalSince1970,
+                               o: option.flatMap { $0.isEmpty ? nil : $0 },
+                               f: flag.flatMap { $0.isEmpty ? nil : $0 }))
         nextSeq += 1
         while entries.count > TB_MAX { entries.removeFirst() }
         save()
@@ -1174,12 +1551,14 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     private var pages: Int { max(1, (entries.count + TB_PAGE - 1) / TB_PAGE) }
     private static let idPrev = NSTouchBarItem.Identifier("com.ekko.tbpage.prev")
     private static let idNext = NSTouchBarItem.Identifier("com.ekko.tbpage.next")
+    private static let idRead = NSTouchBarItem.Identifier("com.ekko.tbpage.read")
 
     private func rebuild() {
         if page > pages - 1 { page = pages - 1 }
         if page < 0 { page = 0 }
         var ids: [NSTouchBarItem.Identifier] = []
-        if page > 0 { ids.append(Self.idPrev) }
+        // 左端固定「⌖」：整页模式下唯一的触发器，页面零感知
+        if PAGE_MODE { ids.append(Self.idRead) }
         let lo = page * TB_PAGE
         let hi = min(lo + TB_PAGE, entries.count)
         if lo < hi {
@@ -1219,10 +1598,13 @@ final class TBOut: NSObject, NSTouchBarDelegate {
                   makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
         if id == Self.idPrev { return arrow(id, "◀", #selector(onPrev)) }
         if id == Self.idNext { return arrow(id, "▶", #selector(onNext)) }
+        if id == Self.idRead { return arrow(id, "⌖", #selector(onRead)) }
         guard let seq = Int(id.rawValue.split(separator: ".").last ?? ""),
               let e = entries.first(where: { $0.seq == seq }) else { return nil }
         let it = NSCustomTouchBarItem(identifier: id)
-        let text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
+        var text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
+        if let o = e.o, !o.isEmpty { text += " " + o }      // 带上选项原文，便于核对
+        if let f = e.f { text += f }
         let lab = NSTextField(labelWithString: text)
         lab.alignment = .center
         lab.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .bold)
@@ -1230,7 +1612,9 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         lab.backgroundColor = .clear
         lab.lineBreakMode = .byTruncatingTail
         lab.maximumNumberOfLines = 1
-        let w = max(52.0, min(150.0, Double(text.count) * 9.0 + 16))
+        let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
+        let w = max(52.0, min(190.0,
+                    Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
         lab.frame = NSRect(x: 0, y: 0, width: w, height: 30)
         it.view = lab
         return it
@@ -1238,6 +1622,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     @objc private func onPrev() { prevPage() }
     @objc private func onNext() { nextPage() }
+    @objc private func onRead() { workQueue.async { pageReadAndAnswer() } }
 
     // ── 落盘 ──
     private func load() {
@@ -1374,7 +1759,9 @@ let PERSIST_KEYS = [
     "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK",
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
     "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
-    "TB_PAGE", "SETTLE_MS", "ASK_RULES"
+    "TB_PAGE", "SETTLE_MS", "ASK_RULES",
+    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_EDGE_PX",
+    "PAGE_GAP_PX", "ECHO_CHECK", "TB_OPTION_MAX", "PAGE_RULES"
 ]
 
 func installAgent(fake: String) -> Int32 {
@@ -1558,6 +1945,14 @@ if args.contains("--diag") {
     DIAG = true
     DUMP_ONLY = true
 }
+// 切块探针：3 秒后读前台窗口，把每一块和它的 y 范围打出来。考前核对用。
+if args.contains("--page-dump") {
+    print("3 秒后读取前台窗口的切块，请现在切到浏览器…")
+    fflush(stdout)
+    sleep(3)
+    pageDump()
+    exit(0)
+}
 if args.contains("--mcp") {
     MCP_ON = true
 }
@@ -1581,7 +1976,13 @@ if !EKKO_URL.isEmpty {
 }
 
 _ = ensureTrusted()
+if PAGE_MODE { TB_ON = true }
 if TB_ON { TBOut.shared.setup() }
+if PAGE_MODE {
+    TBOut.shared.present()
+    log("整页模式已开：鼠标停在题上 → 点触控条左端「⌖」→ 答案落芯片")
+    log("核对切块：./selnSnap --page-dump   （会把每块和 y 范围打出来）")
+}
 if !DUMP_ONLY && !MCP_ON {
     store.startServer()
 }
