@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.2\n")
+    print(" 版本: 2026-11-29  build v0.7.3\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1002,6 +1002,7 @@ func runChecks() -> Int32 {
 
 var TB_ON = env("TB", "0") == "1"
 let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0
+let TB_PIN = env("TB_PIN", "1") != "0"     // 1=常亮（默认），0=沿用 TB_SECONDS 自动消失
 let TB_LABEL_MAX = Int(env("TB_LABEL_MAX", "24")) ?? 24
 let SETTLE_MS = Int(env("SETTLE_MS", "300")) ?? 300   // 鼠标松开后等待选区稳定的毫秒数
 let TB_PAGE = Int(env("TB_PAGE", "5")) ?? 5           // 触控条每页显示几个芯片
@@ -1530,7 +1531,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         page = 0
         rebuild()
         _present()
-        scheduleDismiss(force: 8)
+        scheduleDismiss(force: TB_PIN ? 0 : 8)   // 常亮时自检也留屏
     }
 
     func clear() {
@@ -1651,14 +1652,40 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     }
 
     private var lastPresent: TimeInterval = 0
+    private var pinTimer: Timer?
+    private var beatTimer: Timer?
+    private var beatCount = 0
 
-    private func _present() {
+    /// 常亮：前台 App 一变，系统模态条就被顶掉，这里无条件重推一次
+    func reassert() { onMain { self._present(force: true) } }
+
+    /// 装两个定时器：2 秒看门狗（发现 presented=false 就重推）+ 60 秒心跳日志
+    func startPin(_ on: Bool) {
+        onMain {
+            self.pinTimer?.invalidate(); self.pinTimer = nil
+            self.beatTimer?.invalidate(); self.beatTimer = nil
+            guard on else { return }
+            self.pinTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                guard let s = self else { return }
+                if !s.presented { s._present(force: true) }
+            }
+            self.beatTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+                guard let s = self else { return }
+                s.beatCount += 1
+                s._present(force: true)          // 顺手压一下，防系统悄悄收走
+                log("TouchBar: 心跳 \(s.beatCount)m  条目=\(s.bar.defaultItemIdentifiers.count)  presented=\(s.presented)")
+            }
+            log("TouchBar: 常亮已开（看门狗 2s / 心跳 60s）")
+        }
+    }
+
+    private func _present(force: Bool = false) {
         guard available else {
             log("TouchBar: 私有入口不可用，present 跳过")
             return
         }
         let now = Date().timeIntervalSince1970
-        if presented && now - lastPresent < 2.0 { return }   // 2 秒内不重复推
+        if !force && presented && now - lastPresent < 2.0 { return }   // 2 秒内不重复推
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
         else {
@@ -1776,7 +1803,7 @@ let PERSIST_KEYS = [
     "EKKO_URL", "WB_TOKEN", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
     "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK",
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
-    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
+    "TB", "TB_SECONDS", "TB_PIN", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
     "TB_PAGE", "SETTLE_MS", "ASK_RULES",
     "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_EDGE_PX",
     "PAGE_GAP_PX", "ECHO_CHECK", "TB_OPTION_MAX", "PAGE_RULES"
@@ -1997,6 +2024,7 @@ if args.contains("--tb-debug") {
     print("  PAGE_MODE = \(PAGE_MODE)  TB = \(TB_ON)  TB_PAGE = \(TB_PAGE)")
     TBOut.shared.setup()
     TBOut.shared.flash("12. B  ← 触控条自检")
+    TBOut.shared.startPin(TB_PIN)
     print("  已推一条测试条目，看屏幕上方有没有出现「12. B」。20 秒后退出。")
     fflush(stdout)
     DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(0) }
@@ -2061,6 +2089,13 @@ NSWorkspace.shared.notificationCenter.addObserver(
         // 系统模态触控条会被新前台 App 的触控条覆盖，切回来要重推
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             TBOut.shared.present()
+        }
+        TBOut.shared.startPin(TB_PIN)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { _ in
+            guard TB_PIN else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { TBOut.shared.reassert() }
         }
     }
 }
