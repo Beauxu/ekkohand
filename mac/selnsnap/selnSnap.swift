@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.1\n")
+    print(" 版本: 2026-11-29  build v0.7.2\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1476,7 +1476,8 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         available = Self.hasPrivateAPI()
         load()
         rebuild()          // 没有历史条目时也要把 ⌖ 摆上
-        log("TouchBar: 私有入口 \(available ? "可用" : "不可用")  历史 \(entries.count) 条")
+        log("TouchBar: 私有入口 \(available ? "可用" : "不可用")  历史 \(entries.count) 条  PAGE_MODE=\(PAGE_MODE)")
+        log("TouchBar: 当前条目 \(bar.defaultItemIdentifiers.map { $0.rawValue }.joined(separator: ","))")
     }
 
     // ── 条目管理 ──
@@ -1649,18 +1650,32 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         onMain { self._present() }
     }
 
+    private var lastPresent: TimeInterval = 0
+
     private func _present() {
-        guard available, !presented else { return }
+        guard available else {
+            log("TouchBar: 私有入口不可用，present 跳过")
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        if presented && now - lastPresent < 2.0 { return }   // 2 秒内不重复推
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
-        else { return }
+        else {
+            log("TouchBar: 找不到 presentSystemModalTouchBar，无法上屏")
+            return
+        }
         typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar, Int, NSString) -> Void
+        // 第三参数必须是 system tray item 标识；传自有 id 会让系统找不到而静默失败。
+        // v0.6 一直传空字符串，是可用的形态，恢复它。
         unsafeBitCast(imp, to: Fn.self)(
             cls,
             NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:"),
-            bar, 1, bar.defaultItemIdentifiers.last?.rawValue as NSString? ?? "" as NSString
+            bar, 1, "" as NSString
         )
         presented = true
+        lastPresent = now
+        log("TouchBar: present 已调用  条目=\(bar.defaultItemIdentifiers.count)  私有入口=可用")
     }
 
     func dismiss() {
@@ -1960,6 +1975,34 @@ if args.contains("--mcp") {
     MCP_ON = true
 }
 
+// Touch Bar 体检：不推答案，只把这条链每一层的状态打出来
+if args.contains("--tb-debug") {
+    TB_ON = true
+    print("── TouchBar 体检")
+    print("  macOS = \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    let hasCls = NSClassFromString("NSTouchBar") != nil
+    var hasSel = false
+    if let c: AnyClass = NSClassFromString("NSTouchBar") {
+        hasSel = class_getClassMethod(c, NSSelectorFromString(
+            "presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")) != nil
+        var hasDis = false
+        hasDis = class_getClassMethod(c, NSSelectorFromString(
+            "dismissSystemModalTouchBar:")) != nil
+        print("  dismissSystemModalTouchBar = \(hasDis ? "有" : "无")")
+    }
+    print("  NSTouchBar 类 = \(hasCls ? "有" : "无")")
+    print("  presentSystemModalTouchBar = \(hasSel ? "有" : "无")")
+    let dfr = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_LAZY) != nil
+    print("  DFRFoundation = \(dfr ? "可加载" : "不能加载")")
+    print("  PAGE_MODE = \(PAGE_MODE)  TB = \(TB_ON)  TB_PAGE = \(TB_PAGE)")
+    TBOut.shared.setup()
+    TBOut.shared.flash("12. B  ← 触控条自检")
+    print("  已推一条测试条目，看屏幕上方有没有出现「12. B」。20 秒后退出。")
+    fflush(stdout)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(0) }
+    RunLoop.main.run()
+}
+
 // Touch Bar 单次自测：推一段固定文本，看是否显示、前台是否失焦
 if args.contains("--tb-test") {
     TB_ON = true
@@ -2014,6 +2057,12 @@ NSWorkspace.shared.notificationCenter.addObserver(
     object: nil, queue: .main
 ) { _ in
     installAXObserver()
+    if TB_ON {
+        // 系统模态触控条会被新前台 App 的触控条覆盖，切回来要重推
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            TBOut.shared.present()
+        }
+    }
 }
 
 RunLoop.main.run()
