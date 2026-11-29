@@ -27,6 +27,31 @@ import Network
 import Foundation
 
 // ─────────────────────────── 配置 ───────────────────────────
+// 自动加载 ~/selnsnap/config.env（也可放 ~/selnSnap/config.env）
+// 已存在的环境变量不覆盖——命令行显式 export 优先于文件。
+func loadConfigFile() {
+    let home = NSHomeDirectory()
+    let cands = [home + "/selnsnap/config.env", home + "/selnSnap/config.env",
+                 home + "/selnsnap/.env"]
+    guard let path = cands.first(where: { FileManager.default.fileExists(atPath: $0) }),
+          let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+    for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty || line.hasPrefix("#") { continue }
+        if line.hasPrefix("export ") { line = String(line.dropFirst(7)) }
+        guard let eq = line.firstIndex(of: "=") else { continue }
+        let k = String(line[line.startIndex..<eq]).trimmingCharacters(in: .whitespaces)
+        var v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+        if (v.hasPrefix("\"") && v.hasSuffix("\"") && v.count >= 2) ||
+           (v.hasPrefix("'") && v.hasSuffix("'") && v.count >= 2) {
+            v = String(v.dropFirst().dropLast())
+        }
+        guard !k.isEmpty else { continue }
+        if getenv(k) == nil { setenv(k, v, 0) }
+    }
+}
+loadConfigFile()
+
 func env(_ k: String, _ d: String = "") -> String {
     return ProcessInfo.processInfo.environment[k] ?? d
 }
@@ -1162,7 +1187,9 @@ func xmlEscape(_ s: String) -> String {
 /// 所以把当前 shell 的配置烤进去，否则后台进程什么都连不上。
 let PERSIST_KEYS = [
     "EKKO_URL", "WB_TOKEN", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
-    "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK"
+    "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK",
+    // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
+    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG"
 ]
 
 func installAgent(fake: String) -> Int32 {
