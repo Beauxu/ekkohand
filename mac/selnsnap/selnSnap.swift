@@ -815,7 +815,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build cc45e96+\n")
+    print(" 版本: 2026-11-29  build v0.5.2\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -876,7 +876,8 @@ func runChecks() -> Int32 {
     // 5 上行连通
     if cfgOK {
         let base = EKKO_URL.hasSuffix("/") ? String(EKKO_URL.dropLast()) : EKKO_URL
-        let url = base + "/ekko/api/studio/chat-run/runs"
+        // 探测必须用 GET 且用接受 GET 的路由；chat-run/runs 只接 POST，用它会假报 404
+        let url = base + "/ekko/api/auth/me"
         var status = -1
         var netErr = ""
         var tokenForProbe = EKKO_TOKEN
@@ -902,7 +903,19 @@ func runChecks() -> Int32 {
             }.resume()
             _ = sem.wait(timeout: .now() + 8)
         }
-        if status == 401 || status == 405 || status == 200 || status == 422 {
+        if status == 200 {
+            // 真打一次 chat-run，确认「换票 → 投递 → 拿回答案」整条链通
+            let probe = askEkko("只回复一个字：通", session: EKKO_SESSION)
+            if probe.contains("通") && probe.count <= 6 {
+                row(5, "上行连通", "PASS", "",
+                    "HTTP 200；实测投递成功，Ekko 回「\(probe)」")
+            } else {
+                fail += 1
+                row(5, "上行连通", "FAIL", "E-NET-04",
+                    "鉴权通过但投递失败，返回「\(probe.prefix(80))」。"
+                    + "查会话 \(EKKO_SESSION) 是否存在、模型额度是否耗尽")
+            }
+        } else if status == 401 || status == 405 || status == 422 {
             row(5, "上行连通", "PASS", "", "HTTP \(status) — 服务器可达、鉴权被受理")
         } else if status > 0 {
             warn += 1
