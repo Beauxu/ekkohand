@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.4\n")
+    print(" 版本: 2026-11-29  build v0.7.5\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -2060,7 +2060,8 @@ if args.contains("--tb-debug") {
         print("  已清槽位，退出。")
         exit(0)
     }
-    RunLoop.main.run()
+    _ = NSApplication.shared
+    NSApp.run()
 }
 
 // Touch Bar 单次自测：推一段固定文本，看是否显示、前台是否失焦
@@ -2070,7 +2071,8 @@ if args.contains("--tb-test") {
     TBOut.shared.flash("12. B  ← 测试条目")
     print("已推送测试条目「12. B」，8 秒后自动撤下。")
     print("观察三件事：1) 屏幕上方触控条是否出现该行字  2) 正在打字的窗口是否失焦  3) 按下触控条是否响应")
-    RunLoop.main.run()
+    _ = NSApplication.shared
+    NSApp.run()
 }
 
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
@@ -2142,4 +2144,26 @@ NSWorkspace.shared.notificationCenter.addObserver(
     }
 }
 
-RunLoop.main.run()
+// AppKit 启动完成后把策略再钉一次：finishLaunching 有可能把它改成 .regular，
+// 那样会蹦出 Dock 图标并抢焦点——考试机上绝对不行。
+final class BpAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        log("TouchBar: 启动完成  策略=\(NSApp.activationPolicy().rawValue)  激活=\(NSApp.isActive)")
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
+}
+
+// ── 事件泵 ──
+// RunLoop.main.run() 只跑 run loop，永远不调 -[NSApplication sendEvent:].
+// 触控条的点击是由 TouchBarServer 投递成 NSEvent 进本进程事件队列的，
+// 没有 sendEvent 就没人把它派发给 NSButton 的 target/action：
+// 条画得出来、按下去毫无反应、也不会有任何日志。这就是"点不了"的真因。
+// 换成 NSApp.run() 才有完整的 nextEvent → sendEvent 派发链。
+if TB_ON {
+    log("TouchBar: 事件泵 = NSApp.run()")
+}
+_ = NSApplication.shared
+let bpDelegate = BpAppDelegate()
+NSApp.delegate = bpDelegate
+NSApp.run()
