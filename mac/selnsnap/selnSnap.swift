@@ -37,7 +37,8 @@ let LLM_MODEL = env("LLM_MODEL", "gpt-4o-mini")
 
 // Ekko 会话投递（优先于 LLM_BASE）
 let EKKO_URL = env("EKKO_URL")                    // 例 https://host/ai 或 http://192.168.1.9:8080
-let EKKO_TOKEN = env("EKKO_TOKEN")                // 浏览器 localStorage.hermes_api_key
+let EKKO_TOKEN = env("EKKO_TOKEN")                // 兼容：单次 JWT，10 分钟过期
+let WB_TOKEN = env("WB_TOKEN")                    // 长期设备令牌，推荐用这个
 let EKKO_SESSION = env("EKKO_SESSION", "exam")    // 目标会话 id
 let EKKO_TIMEOUT = Int(env("EKKO_TIMEOUT", "180")) ?? 180
 let EKKO_SILENT = env("EKKO_SILENT", "0") == "1"  // 1 = 只投递，不落盘答案
@@ -194,28 +195,86 @@ func readSelection(_ el: AXUIElement) -> String? {
 
 // ─────────────────────────── 上行目标 ───────────────────────────
 // EKKO_URL 有值 → 投递进 Ekko 会话（同步返回）；否则走 LLM_BASE 直连模型
+// ── 鉴权：长期设备令牌 → 10 分钟 Studio JWT（自动续）──
+// 浏览器里那串 JWT 只有 10 分钟寿命，挂后台必然过期。
+// WB_TOKEN 是长期设备令牌，每次上行前换一张新 JWT，永不掉线。
+var wbJWTCache = ""
+var wbJWTExpiry: TimeInterval = 0
+
+func fetchStudioJWT() -> String {
+    if !wbJWTCache.isEmpty && Date().timeIntervalSince1970 < wbJWTExpiry - 60 {
+        return wbJWTCache
+    }
+    let base = EKKO_URL.hasSuffix("/") ? String(EKKO_URL.dropLast()) : EKKO_URL
+    guard let url = URL(string: base + "/api/ekko/sso-token") else { return "" }
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = 12
+    req.setValue(WB_TOKEN, forHTTPHeaderField: "X-WB-Token")
+    let sem = DispatchSemaphore(value: 0)
+    var out = ""
+    URLSession.shared.dataTask(with: req) { data, resp, err in
+        defer { sem.signal() }
+        if let e = err { log("sso: \(e.localizedDescription)"); return }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, let d = data,
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let t = o["token"] as? String else {
+            log("sso HTTP \(code) — WB_TOKEN 无效或已撤销")
+            return
+        }
+        out = t
+    }.resume()
+    _ = sem.wait(timeout: .now() + 15)
+    if !out.isEmpty {
+        wbJWTCache = out
+        wbJWTExpiry = Date().timeIntervalSince1970 + 600
+    }
+    return out
+}
+
 func askEkko(_ q: String, session: String? = nil) -> String {
     if EKKO_URL.isEmpty { return "未配置 EKKO_URL" }
     let sess = (session?.isEmpty == false) ? session! : EKKO_SESSION
-    guard let url = URL(string: EKKO_URL.hasSuffix("/") ? EKKO_URL + "api/studio/chat-run/runs"
-                                                       : EKKO_URL + "/api/studio/chat-run/runs") else {
+    let base = EKKO_URL.hasSuffix("/") ? String(EKKO_URL.dropLast()) : EKKO_URL
+    guard let url = URL(string: base + "/ekko/api/studio/chat-run/runs") else {
         return "EKKO_URL 不合法"
     }
+
+    // 有设备令牌就用「换票」模式；没有就退回单次 JWT（会过期）
+    let bearer: String
+    var extra: [String: String] = [:]
+    if !WB_TOKEN.isEmpty {
+        let jwt = fetchStudioJWT()
+        if jwt.isEmpty { return "鉴权失败：WB_TOKEN 换票无返回" }
+        bearer = jwt
+        extra["X-WB-Token"] = WB_TOKEN
+    } else {
+        bearer = EKKO_TOKEN
+    }
+
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
     req.timeoutInterval = Double(EKKO_TIMEOUT)
-    req.setValue("Bearer " + EKKO_TOKEN, forHTTPHeaderField: "Authorization")
+    req.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    for (k, v) in extra { req.setValue(v, forHTTPHeaderField: k) }
     let body: [String: Any] = ["session_id": sess, "input": q]
     req.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [])
 
     let sem = DispatchSemaphore(value: 0)
     var result = ""
-    let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+    URLSession.shared.dataTask(with: req) { data, resp, err in
         defer { sem.signal() }
         if let err = err { log("ekko: \(err.localizedDescription)"); return }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard let data = data, let s = String(data: data, encoding: .utf8) else { return }
+        if code == 401 {
+            log("ekko 401 — 换票后仍被拒，清缓存重试一次")
+            wbJWTCache = ""
+            result = "HTTP 401"
+            return
+        }
         if code != 200 {
             log("ekko HTTP \(code): \(s.prefix(160))")
             result = "HTTP \(code)"
@@ -231,11 +290,11 @@ func askEkko(_ q: String, session: String? = nil) -> String {
             result = out.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         log("ekko run \(runId) status=\(status) out=\(result.count)字")
-    }
-    task.resume()
+    }.resume()
     _ = sem.wait(timeout: .now() + Double(EKKO_TIMEOUT) + 5)
     return result
 }
+
 
 // ─────────────────────────── 云端 ───────────────────────────
 func askCloud(_ q: String) -> String {
@@ -780,25 +839,36 @@ func runChecks() -> Int32 {
         cfgOK = false; fail += 1
         row(4, "上行配置", "FAIL", "E-CFG-01", "EKKO_URL 为空。export EKKO_URL=https://你的域名")
     }
-    if EKKO_TOKEN.isEmpty {
+    if EKKO_TOKEN.isEmpty && WB_TOKEN.isEmpty {
         cfgOK = false; fail += 1
-        row(4, "上行配置", "FAIL", "E-CFG-02", "EKKO_TOKEN 为空。export EKKO_TOKEN=$(cat ~/selnSnap/ekko.token)")
+        row(4, "上行配置", "FAIL", "E-CFG-02", "WB_TOKEN 和 EKKO_TOKEN 都没设。export WB_TOKEN=...")
     }
     if cfgOK {
-        row(4, "上行配置", "PASS", "", "url=\(EKKO_URL) 会话=\(EKKO_SESSION) token=\(EKKO_TOKEN.count)字符")
+        let kind = WB_TOKEN.isEmpty ? "单次JWT(\(EKKO_TOKEN.count)字符,10分钟过期)" : "设备令牌(\(WB_TOKEN.count)字符,长期)"
+        row(4, "上行配置", "PASS", "", "url=\(EKKO_URL) 会话=\(EKKO_SESSION) \(kind)")
     }
 
     // 5 上行连通
     if cfgOK {
-        let url = EKKO_URL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    + "/api/studio/chat-run/runs"
+        let base = EKKO_URL.hasSuffix("/") ? String(EKKO_URL.dropLast()) : EKKO_URL
+        let url = base + "/ekko/api/studio/chat-run/runs"
         var status = -1
         var netErr = ""
-        if let u = URL(string: url) {
+        var tokenForProbe = EKKO_TOKEN
+        if !WB_TOKEN.isEmpty {
+            tokenForProbe = fetchStudioJWT()
+            if tokenForProbe.isEmpty {
+                fail += 1
+                row(5, "上行连通", "FAIL", "E-NET-03",
+                    "设备令牌换票失败。WB_TOKEN 无效或已被撤销")
+            }
+        }
+        if let u = URL(string: url), !tokenForProbe.isEmpty {
             var req = URLRequest(url: u)
             req.httpMethod = "GET"
             req.timeoutInterval = 6
-            req.setValue("Bearer \(EKKO_TOKEN)", forHTTPHeaderField: "Authorization")
+            req.setValue("Bearer \(tokenForProbe)", forHTTPHeaderField: "Authorization")
+            if !WB_TOKEN.isEmpty { req.setValue(WB_TOKEN, forHTTPHeaderField: "X-WB-Token") }
             let sem = DispatchSemaphore(value: 0)
             URLSession.shared.dataTask(with: req) { _, resp, err in
                 if let e = err { netErr = e.localizedDescription }
@@ -1091,7 +1161,7 @@ func xmlEscape(_ s: String) -> String {
 /// 真正被 launchd 继承的只有 plist 里 EnvironmentVariables，
 /// 所以把当前 shell 的配置烤进去，否则后台进程什么都连不上。
 let PERSIST_KEYS = [
-    "EKKO_URL", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
+    "EKKO_URL", "WB_TOKEN", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
     "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK"
 ]
 
@@ -1291,6 +1361,7 @@ if args.contains("--tb-test") {
 }
 
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
+log("鉴权 = \(WB_TOKEN.isEmpty ? (EKKO_TOKEN.isEmpty ? "无" : "单次JWT(10分钟)") : "设备令牌(长期)")")
 if !EKKO_URL.isEmpty {
     log("上行目标 = EKKO \(EKKO_URL)  会话=\(EKKO_SESSION)  token=\(EKKO_TOKEN.isEmpty ? "缺失" : "\(EKKO_TOKEN.count)字符")")
 } else {
