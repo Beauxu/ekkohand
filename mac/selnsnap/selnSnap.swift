@@ -615,6 +615,7 @@ func pipeline(source: String) {
     let ans = askCloud(text)
     if ans.isEmpty { log("[\(source)] 上行无返回"); return }
     if EKKO_URL.isEmpty { log("[\(source)] 答案: \(ans)") }
+    if TB_ON { TBOut.shared.show(ans) }          // 答案上 Touch Bar，终端与主屏不留字
     if EKKO_SILENT {
         log("[\(source)] 静默投递完成（答案只在会话里看）")
         return
@@ -711,6 +712,113 @@ func selftest() -> Int32 {
 
     print("VERDICT:", pass ? "PASS" : "FAIL")
     return pass ? 0 : 1
+}
+
+// ─────────────────── Touch Bar 输出 ───────────────────
+// 硬件事实：Touch Bar 是一块独立显示（1085×30pt），走自己的 DFR 通道，
+// 不进主屏捕获（getDisplayMedia 的可选列表里没有它），绘图不夺焦、
+// 不触发 visibilitychange。位置在你手指上方，正对本人、背对侧机位。
+//
+// 系统只允许「当前活动 App 给自己的窗口挂 Touch Bar」。
+// 后台进程要全局显示，只有一条路：私有方法
+//   +[NSTouchBar presentSystemModalTouchBar:placement:systemTrayItemIdentifier:]
+// placement = 1 覆盖系统功能键区。MTMR / Pushling / GlintBar 走的都是这条。
+
+var TB_ON = env("TB", "0") == "1"
+let TB_SECONDS = Double(env("TB_SECONDS", "8")) ?? 8.0
+
+final class TBOut: NSObject, NSTouchBarDelegate {
+    static let shared = TBOut()
+    private let bar = NSTouchBar()
+    private let label = NSTextField(labelWithString: "")
+    private let itemID = NSTouchBarItem.Identifier("com.ekko.tb.answer")
+    private var presented = false
+    private var timer: Timer?
+    private(set) var available = false
+
+    func setup() {
+        // 只建 App 实例拿 run loop 语义，绝不 activate → 前台 App 不变
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.accessory)
+
+        label.frame = NSRect(x: 0, y: 0, width: 1085, height: 30)
+        label.alignment = .center
+        label.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .semibold)
+        label.textColor = .white
+        label.backgroundColor = .clear
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        bar.delegate = self
+        bar.principalItemIdentifier = itemID
+        bar.defaultItemIdentifiers = [itemID]
+        hideCloseBox()
+        available = Self.hasPrivateAPI()
+        log("TouchBar: 私有入口 \(available ? "可用" : "不可用（非 Touch Bar 机型？）")")
+    }
+
+    func touchBar(_ tb: NSTouchBar,
+                  makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        let it = NSCustomTouchBarItem(identifier: id)
+        it.view = label
+        return it
+    }
+
+    func show(_ text: String) {
+        guard available else { return }
+        label.stringValue = text
+        if !presented { present() }
+        if TB_SECONDS > 0 {
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: TB_SECONDS, repeats: false) { [weak self] _ in
+                self?.hide()
+            }
+        }
+        log("TouchBar: 显示 \(text.count) 字")
+    }
+
+    func hide() {
+        guard presented else { return }
+        guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
+              let imp = Self.imp("dismissSystemModalTouchBar:") else { return }
+        typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar) -> Void
+        let sel = NSSelectorFromString("dismissSystemModalTouchBar:")
+        unsafeBitCast(imp, to: Fn.self)(cls, sel, bar)
+        presented = false
+    }
+
+    private func present() {
+        guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
+              let imp = Self.imp("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
+        else { return }
+        typealias Fn = @convention(c) (AnyObject, Selector, NSTouchBar, Int, NSString) -> Void
+        let sel = NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
+        unsafeBitCast(imp, to: Fn.self)(cls, sel, bar, 1, itemID.rawValue as NSString)
+        presented = true
+    }
+
+    private static func hasPrivateAPI() -> Bool {
+        guard let cls: AnyClass = NSClassFromString("NSTouchBar") else { return false }
+        return class_getClassMethod(
+            cls,
+            NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
+        ) != nil
+    }
+
+    private static func imp(_ name: String) -> IMP? {
+        guard let cls: AnyClass = NSClassFromString("NSTouchBar") else { return nil }
+        guard let m = class_getClassMethod(cls, NSSelectorFromString(name)) else { return nil }
+        return method_getImplementation(m)
+    }
+
+    /// 系统模态 Touch Bar 默认带一个关闭叉，藏掉它
+    private func hideCloseBox() {
+        let p = "/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation"
+        guard let h = dlopen(p, RTLD_LAZY) else { return }
+        defer { dlclose(h) }
+        guard let s = dlsym(h, "DFRSystemModalShowsCloseBoxWhenFrontMost") else { return }
+        typealias F = @convention(c) (Bool) -> Void
+        unsafeBitCast(s, to: F.self)(false)
+    }
 }
 
 // ─────────────────── 伪装 / 后台常驻 ───────────────────
@@ -946,6 +1054,16 @@ if args.contains("--mcp") {
     MCP_ON = true
 }
 
+// Touch Bar 单次自测：推一段固定文本，看是否显示、前台是否失焦
+if args.contains("--tb-test") {
+    TB_ON = true
+    TBOut.shared.setup()
+    TBOut.shared.show("TOUCH BAR OK 1234ABCD · 答案将显示在这里")
+    print("已推送测试文本。\(Int(TB_SECONDS)) 秒后自动撤下。")
+    print("观察三件事：1) 屏幕上方触控条是否出现该行字  2) 正在打字的窗口是否失焦  3) 按下触控条是否响应")
+    RunLoop.main.run()
+}
+
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
 if !EKKO_URL.isEmpty {
     log("上行目标 = EKKO \(EKKO_URL)  会话=\(EKKO_SESSION)  token=\(EKKO_TOKEN.isEmpty ? "缺失" : "\(EKKO_TOKEN.count)字符")")
@@ -954,6 +1072,7 @@ if !EKKO_URL.isEmpty {
 }
 
 _ = ensureTrusted()
+if TB_ON { TBOut.shared.setup() }
 if !DUMP_ONLY && !MCP_ON {
     store.startServer()
 }
