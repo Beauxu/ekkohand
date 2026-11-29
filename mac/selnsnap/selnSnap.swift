@@ -259,6 +259,18 @@ func fetchStudioJWT() -> String {
 }
 
 func askEkko(_ q: String, session: String? = nil) -> String {
+    // 网关 502/503/504 多为上游瞬时不可用或超时，重试一次通常就过
+    for attempt in 1...2 {
+        let r = askEkkoOnce(q, session: session)
+        if r.hasPrefix("HTTP 502") || r.hasPrefix("HTTP 503") || r.hasPrefix("HTTP 504") {
+            if attempt == 1 { log("ekko \(r)，2 秒后重试"); Thread.sleep(forTimeInterval: 2); continue }
+        }
+        return r
+    }
+    return "HTTP 502"
+}
+
+func askEkkoOnce(_ q: String, session: String? = nil) -> String {
     if EKKO_URL.isEmpty { return "未配置 EKKO_URL" }
     let sess = (session?.isEmpty == false) ? session! : EKKO_SESSION
     let base = EKKO_URL.hasSuffix("/") ? String(EKKO_URL.dropLast()) : EKKO_URL
@@ -301,7 +313,11 @@ func askEkko(_ q: String, session: String? = nil) -> String {
             return
         }
         if code != 200 {
-            log("ekko HTTP \(code): \(s.prefix(160))")
+            if code == 502 {
+                log("ekko 502 — 网关到 Studio 的上游超时/断开（代理侧 EKKO_PROXY_TIMEOUT）。上游原文: \(s.prefix(120))")
+            } else {
+                log("ekko HTTP \(code): \(s.prefix(160))")
+            }
             result = "HTTP \(code)"
             return
         }
@@ -815,7 +831,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.5.2\n")
+    print(" 版本: 2026-11-29  build v0.5.3\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -998,6 +1014,14 @@ func parseQNum(_ text: String) -> Int? {
 
 final class TBOut: NSObject, NSTouchBarDelegate {
     static let shared = TBOut()
+
+    /// 所有 AppKit 调用（NSApplication / NSTouchBar / NSWindow）必须在主线程。
+    /// pipeline 跑在 dispatch 后台队列上，直接碰 AppKit 会抛
+    /// "NSWindow should only be instantiated on the main thread" 并 abort。
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work(); return }
+        DispatchQueue.main.sync(execute: work)
+    }
     private let bar = NSTouchBar()
     private var entries: [TBEntry] = []
     private var nextSeq = 1
@@ -1007,6 +1031,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     var entryCount: Int { entries.count }
 
     func setup() {
+        onMain { self._setup() }
+    }
+
+    private func _setup() {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)     // 不进 Dock、不激活
         bar.delegate = self
@@ -1018,6 +1046,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     // ── 条目管理 ──
     func add(question: String, answer: String) {
+        onMain { self._add(question: question, answer: answer) }
+    }
+
+    private func _add(question: String, answer: String) {
         guard available else { return }
         if let last = entries.last, last.q == String(question.prefix(80)) {
             return                                 // 同题不重复追加
@@ -1030,25 +1062,33 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         while entries.count > TB_MAX { entries.removeFirst() }
         save()
         rebuild()
-        present()
+        _present()
         scheduleDismiss()
         log("TouchBar: 第 \(n) 题已上屏，当前 \(entries.count) 条")
     }
 
     func flash(_ text: String) {
+        onMain { self._flash(text) }
+    }
+
+    private func _flash(_ text: String) {
         entries = [TBEntry(seq: nextSeq, n: 0, a: text, q: "SELFTEST",
                            ts: Date().timeIntervalSince1970)]
         nextSeq += 1
         rebuild()
-        present()
+        _present()
         scheduleDismiss(force: 8)
     }
 
     func clear() {
+        onMain { self._clear() }
+    }
+
+    private func _clear() {
         entries.removeAll()
         save()
         rebuild()
-        dismiss()
+        _dismiss()
     }
 
     private func rebuild() {
@@ -1095,6 +1135,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     // ── 呈现 / 撤下 ──
     func present() {
+        onMain { self._present() }
+    }
+
+    private func _present() {
         guard available, !presented else { return }
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
@@ -1109,6 +1153,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     }
 
     func dismiss() {
+        onMain { self._dismiss() }
+    }
+
+    private func _dismiss() {
         guard presented else { return }
         guard let cls: AnyClass = NSClassFromString("NSTouchBar"),
               let imp = Self.imp("dismissSystemModalTouchBar:") else { return }
@@ -1122,7 +1170,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         let s = force ?? TB_SECONDS
         guard s > 0 else { return }              // 0 = 常驻
         dismissTimer = Timer.scheduledTimer(withTimeInterval: s, repeats: false) { [weak self] _ in
-            self?.dismiss()
+            self?._dismiss()
         }
     }
 
