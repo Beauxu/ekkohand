@@ -715,7 +715,7 @@ func pipeline(source: String) {
     let ans = askCloud(text)
     if ans.isEmpty { log("[\(source)] 上行无返回"); return }
     if EKKO_URL.isEmpty { log("[\(source)] 答案: \(ans)") }
-    if TB_ON { TBOut.shared.add(question: text, answer: ans) }   // 答案上触控条，按题号累积
+    if TB_ON { TBOut.shared.add(question: text, answer: shortAnswer(ans)) }   // 触控条只上短答案
     if EKKO_SILENT {
         log("[\(source)] 静默投递完成（答案只在会话里看）")
         return
@@ -831,7 +831,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.5.3\n")
+    print(" 版本: 2026-11-29  build v0.5.4\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -981,7 +981,9 @@ func runChecks() -> Int32 {
 // placement = 1 覆盖系统功能键区。MTMR / Pushling / GlintBar 走的是同一条。
 
 var TB_ON = env("TB", "0") == "1"
-let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0   // 0 = 常驻不撤；>0 = 该秒数后自动撤
+let TB_SECONDS = Double(env("TB_SECONDS", "0")) ?? 0.0
+let TB_LABEL_MAX = Int(env("TB_LABEL_MAX", "24")) ?? 24
+let ANSWER_MODE = env("ANSWER_MODE", "letter")   // letter|first|full   // 0 = 常驻不撤；>0 = 该秒数后自动撤
 let TB_MAX = Int(env("TB_MAX", "60")) ?? 60              // 触控条上最多保留多少条
 let TB_FILE = OUT_DIR.appendingPathComponent("tb_answers.json")
 
@@ -1010,6 +1012,42 @@ func parseQNum(_ text: String) -> Int? {
         }
     }
     return nil
+}
+
+
+// ─────────────────── 答案压缩：触控条只上短答案 ───────────────────
+// 上行拿回来的是整段解析（可能有 1000+ 字），触控条放不下也没意义。
+// 全场只保留第一段的判定结果；全文照旧写 answers.jsonl。
+func shortAnswer(_ raw: String) -> String {
+    if ANSWER_MODE == "full" { return raw }
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    // 去掉代码围栏和 bp 前缀
+    s = s.replacingOccurrences(of: "```", with: "")
+    if s.hasPrefix("bp:") {
+        s = String(s.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+        if let nl = s.firstIndex(of: "\n") { s = String(s[s.index(after: nl)...]) }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    // 优先抓「答案：X」
+    if ANSWER_MODE == "letter" {
+        if let r = s.range(of: "答案\\s*[:：]?\\s*([A-Da-d])", options: .regularExpression) {
+            let m = String(s[r])
+            if let c = m.last, "ABCD".contains(c) { return String(c) }
+        }
+        if let r = s.range(of: "^[\\s*#>-]*([A-D])[.、,，)）\\s]", options: .regularExpression) {
+            return String(String(s[r]).trimmingCharacters(in: CharacterSet(charactersIn: "* >-#\n")) .prefix(1))
+        }
+    }
+    // 取第一行有内容的
+    for line in s.split(separator: "\n", omittingEmptySubsequences: true) {
+        var t = String(line).trimmingCharacters(in: .whitespaces)
+        t = t.replacingOccurrences(of: "**", with: "")
+        t = t.replacingOccurrences(of: "##", with: "")
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: "*# >-"))
+        if t.isEmpty { continue }
+        return String(t.prefix(TB_LABEL_MAX))
+    }
+    return String(s.prefix(TB_LABEL_MAX))
 }
 
 final class TBOut: NSObject, NSTouchBarDelegate {
@@ -1250,7 +1288,7 @@ let PERSIST_KEYS = [
     "EKKO_URL", "WB_TOKEN", "EKKO_TOKEN", "EKKO_SESSION", "EKKO_TIMEOUT", "EKKO_SILENT",
     "POLL_MS", "MIN_CHARS", "MAX_CHARS", "DEDUPE_SEC", "SPEAK",
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
-    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG"
+    "TB", "TB_SECONDS", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE"
 ]
 
 func installAgent(fake: String) -> Int32 {
