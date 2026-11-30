@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.9.2\n")
+    print(" 版本: 2026-11-29  build v0.10.0\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -909,7 +909,7 @@ func runChecks() -> Int32 {
     }
     if cfgOK {
         let kind = WB_TOKEN.isEmpty ? "单次JWT(\(EKKO_TOKEN.count)字符,10分钟过期)" : "设备令牌(\(WB_TOKEN.count)字符,长期)"
-        row(4, "上行配置", "PASS", "", "url=\(EKKO_URL) 会话=\(EKKO_SESSION) \(kind)")
+        row(4, "上行配置", "PASS", "", "url=\(EKKO_URL) 会话池=\(sessionPool.joined(separator: ",")) 并发=\(PAGE_PARALLEL) \(kind)")
     }
 
     // 5 上行连通
@@ -1107,6 +1107,9 @@ let PAGE_MAX = Int(env("PAGE_MAX_CHARS", "2500")) ?? 2500
 let PAGE_PARALLEL = max(1, min(9, Int(env("PAGE_PARALLEL", "5")) ?? 5))
 // 急停是否直接退出进程。0=只刹车保留进程（默认），1=刹车并退出
 let TB_ESTOP_QUIT = env("TB_ESTOP_QUIT", "0") == "1"
+// 并行会话数。Ekko 单会话内部是串行队列（isWorking 时新 run 排队），
+// 所以真并行只能靠多个 session_id 分摊。1 = 关闭（退回单会话串行）
+let PAGE_SESSIONS = max(1, min(8, Int(env("PAGE_SESSIONS", "4")) ?? 4))
 let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
 let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
 let ECHO_CHECK = env("ECHO_CHECK", "1") == "1"
@@ -1383,6 +1386,37 @@ func setHalted(_ v: Bool) { haltLock.lock(); halted = v; haltLock.unlock() }
 let inflightLock = NSLock()
 var inflightKeys: Set<String> = []
 
+// ── 会话池：Ekko 每会话一条串行队列，多会话才是真并行 ──────────────
+/// 池子内容：EKKO_SESSIONS 逗号分隔优先；否则从 EKKO_SESSION 派生出
+/// base、base-2、base-3…（这些会话由 chat-run 自动创建，无需预先建）
+let sessionPool: [String] = {
+    let raw = env("EKKO_SESSIONS", "")
+    let names = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    if !names.isEmpty { return names }
+    if PAGE_SESSIONS <= 1 { return [EKKO_SESSION] }
+    return (1...PAGE_SESSIONS).map { $0 == 1 ? EKKO_SESSION : "\(EKKO_SESSION)-\($0)" }
+}()
+var sessionBusy: [String: Int] = [:]
+let sessionBusyLock = NSLock()
+
+/// 挑当前在跑最少的会话；同权时按池顺序，保证均匀
+func sessionAcquire() -> String {
+    sessionBusyLock.lock(); defer { sessionBusyLock.unlock() }
+    var best = sessionPool[0], bestN = Int.max
+    for s in sessionPool {
+        let n = sessionBusy[s] ?? 0
+        if n < bestN { bestN = n; best = s }
+    }
+    sessionBusy[best, default: 0] += 1
+    return best
+}
+
+func sessionRelease(_ s: String) {
+    sessionBusyLock.lock()
+    sessionBusy[s] = max(0, (sessionBusy[s] ?? 1) - 1)
+    sessionBusyLock.unlock()
+}
+
 func inflightCount() -> Int {
     inflightLock.lock(); defer { inflightLock.unlock() }
     return inflightKeys.count
@@ -1432,14 +1466,16 @@ func deliver(num: Int?, body: String, grade: String, how: String) {
     updateInflightStage()
     log("[page] \(how) 第 \(n) 题开始解 (在飞 \(inflightCount())/\(PAGE_PARALLEL), \(grade)级, \(body.count)字)")
 
+    let sess = sessionAcquire()
+    log("[page] 第 \(n) 题 → 会话 \(sess)")
     askQueue.async {
-        defer { inflightEnd(key) }
-        resolve(num: n, tag: tag, body: body, grade: grade, how: how, key: key)
+        defer { inflightEnd(key); sessionRelease(sess) }
+        resolve(num: n, tag: tag, body: body, grade: grade, how: how, key: key, sess: sess)
     }
 }
 
 /// 真正的上行 + 四道闸 + 回显 + 落盘。跑在并发队列上。
-func resolve(num n: Int, tag: String, body: String, grade: String, how: String, key: String) {
+func resolve(num n: Int, tag: String, body: String, grade: String, how: String, key: String, sess: String) {
     let h = fnv1a(body)
 
     // 重试判定要在锁里读，否则并发时 lastPage* 会被别的题改掉
@@ -1454,7 +1490,7 @@ func resolve(num n: Int, tag: String, body: String, grade: String, how: String, 
 
     if isHalted() { log("[page] 第 \(n) 题 已急停，丢弃"); return }
 
-    let raw = askEkko(ask)
+    let raw = askEkko(ask, session: sess)
     if isHalted() {
         log("[page] 第 \(n) 题 急停后返回，丢弃不上屏")
         return
@@ -1865,6 +1901,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             }
             setHalted(true)
             inflightLock.lock(); inflightKeys.removeAll(); inflightLock.unlock()
+            sessionBusyLock.lock(); sessionBusy.removeAll(); sessionBusyLock.unlock()
             self.entries.removeAll()
             self.nextSeq = 1
             self.page = 0
@@ -2113,7 +2150,7 @@ let PERSIST_KEYS = [
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
     "TB", "TB_SECONDS", "TB_PIN", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
     "TB_PAGE", "SETTLE_MS", "ASK_RULES",
-    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_PARALLEL", "TB_ESTOP_QUIT", "PAGE_EDGE_PX",
+    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_PARALLEL", "PAGE_SESSIONS", "EKKO_SESSIONS", "TB_ESTOP_QUIT", "PAGE_EDGE_PX",
     "PAGE_GAP_PX", "ECHO_CHECK", "TB_OPTION_MAX", "PAGE_RULES"
 ]
 
@@ -2385,7 +2422,7 @@ if args.contains("--tb-test") {
 log("AXIsProcessTrusted = \(AXIsProcessTrusted())")
 log("鉴权 = \(WB_TOKEN.isEmpty ? (EKKO_TOKEN.isEmpty ? "无" : "单次JWT(10分钟)") : "设备令牌(长期)")")
 if !EKKO_URL.isEmpty {
-    log("上行目标 = EKKO \(EKKO_URL)  会话=\(EKKO_SESSION)  token=\(EKKO_TOKEN.isEmpty ? "缺失" : "\(EKKO_TOKEN.count)字符")")
+    log("上行目标 = EKKO \(EKKO_URL)  会话池=\(sessionPool.joined(separator: ","))  并发=\(PAGE_PARALLEL)  token=\(EKKO_TOKEN.isEmpty ? "缺失" : "\(EKKO_TOKEN.count)字符")")
 } else {
     log("上行目标 = LLM \(LLM_BASE)  model=\(LLM_MODEL)  key=\(LLM_KEY.isEmpty ? "缺失" : "已配置")")
 }
