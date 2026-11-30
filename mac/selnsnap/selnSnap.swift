@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.0\n")
+    print(" 版本: 2026-11-29  build v0.10.1\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1286,25 +1286,13 @@ func hitBlock(_ blocks: [PageBlock], at p: CGPoint) -> (PageBlock?, String) {
 }
 
 /// 发送前的四道闸。任何一道不过就不给答案。
+/// 切块闸门。只保留硬指标：长度、视口裁切。
+/// 关键词白名单（下列/关于/应/哪…）已删除 —— 命中靠鼠标位置，
+/// 用九个词二次否决只会误杀判断题、填空题、简答题。
 func pageGate(_ b: PageBlock, viewport: CGRect) -> String? {
     let n = b.text.count
     if n < PAGE_MIN { return "!短" }
     if n > PAGE_MAX { return "!长" }
-    let qw = ["（ ）", "（  ）", "（  ）", "( )", "下列", "关于", "正确的是",
-              "错误的是", "不属于", "属于", "应", "？", "?", "哪"]
-    if !qw.contains(where: { b.text.contains($0) }) { return "!非题" }
-    // 选项完整性：出现 A 选项就必须找到 B、C
-    let hasA = b.text.contains("A.") || b.text.contains("A、") || b.text.contains("A．")
-    if hasA {
-        let hasB = b.text.contains("B.") || b.text.contains("B、") || b.text.contains("B．")
-        let hasC = b.text.contains("C.") || b.text.contains("C、") || b.text.contains("C．")
-        if !(hasB && hasC) { return "!缺项" }
-    }
-    // 圈号选项
-    if b.text.contains("①") {
-        let c2 = b.text.contains("②"), c3 = b.text.contains("③")
-        if !(c2 && c3) { return "!缺项" }
-    }
     // 视口裁切
     if b.rect.minY < viewport.minY + PAGE_PAD { return "~上裁" }
     if b.rect.maxY > viewport.maxY - PAGE_PAD { return "~下裁" }
