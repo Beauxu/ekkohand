@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.8.0\n")
+    print(" 版本: 2026-11-29  build v0.8.1\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1548,7 +1548,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             entries[entries.count - 1] = upd
             save()
             gotoLastPage()
-            _present()
+            refreshBar()
             scheduleDismiss()
             log("TouchBar: 第 \(last.n) 题 更新为 \(answer)")
             return
@@ -1563,7 +1563,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         while entries.count > TB_MAX { entries.removeFirst() }
         save()
         gotoLastPage()
-        _present()
+        refreshBar()
         scheduleDismiss()
         log("TouchBar: 第 \(n) 题已上屏，共 \(entries.count) 条，第 \(page + 1)/\(pages) 页")
     }
@@ -1618,8 +1618,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             l.stringValue = s
             l.textColor = Self.stageColor(s)
         } else {
-            rebuild()
-            _present()
+            refreshBar()
         }
         stageTimer?.invalidate(); stageTimer = nil
         if s == "✓" || s == "!" {
@@ -1662,10 +1661,10 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     }
 
     func nextPage() {
-        onMain { if self.page < self.pages - 1 { self.page += 1; self.rebuild(); self._present() } }
+        onMain { if self.page < self.pages - 1 { self.page += 1; self.refreshBar() } }
     }
     func prevPage() {
-        onMain { if self.page > 0 { self.page -= 1; self.rebuild(); self._present() } }
+        onMain { if self.page > 0 { self.page -= 1; self.refreshBar() } }
     }
     private func gotoLastPage() {
         page = pages - 1
@@ -1775,6 +1774,21 @@ final class TBOut: NSObject, NSTouchBarDelegate {
                 self._present(force: true)
                 log("TouchBar: 已清槽位并重推")
             }
+        }
+    }
+
+    /// 条目集合一变，系统不会自己重建已经上屏的模态条。
+    /// 必须 撤下 → 等一帧 → 重推，bar 才会按新的 defaultItemIdentifiers 重建。
+    /// v0.8.0 加了状态位，identifier 从 1 个变 2 个、再变 N 个，
+    /// 老的刷新路径没做这一步，所以数据进了 JSON 却没上屏。
+    private func refreshBar() {
+        rebuild()
+        let ids = bar.defaultItemIdentifiers.map { $0.rawValue }
+        log("TouchBar: 刷新 \(ids.count) 项 → \(ids.joined(separator: " | "))")
+        _dismiss()
+        presented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            self._present(force: true)
         }
     }
 
@@ -2155,6 +2169,32 @@ if args.contains("--tb-debug") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
         TBOut.shared.dismissNow()
         print("  已清槽位，退出。")
+        exit(0)
+    }
+    _ = NSApplication.shared
+    NSApp.run()
+}
+
+// 渲染隔离测试：只把 tb_answers.json 里已有的条目推上触控条，
+// 不读屏、不联网、不走任何答题逻辑。用来把"渲染"和"流程"分开定性。
+if args.contains("--tb-replay") {
+    TB_ON = true
+    print("── 触控条回放：只读 \(TB_FILE.path) ，不联网")
+    TBOut.shared.setup()
+    let n = TBOut.shared.entryCount
+    print("  已载入 \(n) 条历史条目")
+    if n == 0 {
+        print("  ★ 文件是空的或读不到，先确认路径：")
+        print("    \(TB_FILE.path)")
+        print("    内容应是 JSON 数组，每项含 seq/n/a/q/o/f")
+    }
+    TBOut.shared.present()
+    TBOut.shared.setStage("○")
+    TBOut.shared.startPin(TB_PIN)
+    print("  已上屏，20 秒后退出。看清楚触控条上有没有那 \(n) 个芯片。")
+    fflush(stdout)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+        TBOut.shared.dismissNow()
         exit(0)
     }
     _ = NSApplication.shared
