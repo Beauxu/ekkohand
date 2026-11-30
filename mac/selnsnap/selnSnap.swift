@@ -1852,27 +1852,28 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     /// 急停：丢弃所有在飞结果、擦掉芯片、撤下触控条。
     /// 再按一次恢复（芯片历史已清，从空开始）。
     func toggleHalt() {
-        onMain {
+        onMain { [weak self] in
+            guard let self = self else { return }
             if isHalted() {
                 setHalted(false)
-                stopRef?.title = "■"
-                stopRef?.contentTintColor = .systemRed
+                self.stopRef?.title = "■"
+                self.stopRef?.contentTintColor = .systemRed
                 log("TouchBar: 急停解除，恢复待命")
-                setStage("○")
-                refreshBar()
+                self._setStage("○")
+                self.refreshBar()
                 return
             }
             setHalted(true)
             inflightLock.lock(); inflightKeys.removeAll(); inflightLock.unlock()
-            entries.removeAll()
-            nextSeq = 1
-            page = 0
-            save()
-            stopRef?.title = "▶"
-            stopRef?.contentTintColor = .systemGreen
+            self.entries.removeAll()
+            self.nextSeq = 1
+            self.page = 0
+            self.save()
+            self.stopRef?.title = "▶"
+            self.stopRef?.contentTintColor = .systemGreen
             log("TouchBar: 急停触发 — 在飞清零、芯片清空、答案全部撤下")
-            setStage("停")
-            refreshBar()          // 条上只剩 [▶] 和「停」，一个答案都不留
+            self._setStage("停")
+            self.refreshBar()          // 条上只剩 [▶] 和「停」，一个答案都不留
             if TB_ESTOP_QUIT {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     log("TouchBar: 急停退出")
