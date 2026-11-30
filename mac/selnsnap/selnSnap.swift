@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.5\n")
+    print(" 版本: 2026-11-29  build v0.10.6\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1111,6 +1111,9 @@ let TB_ESTOP_QUIT = env("TB_ESTOP_QUIT", "0") == "1"
 // 所以真并行只能靠多个 session_id 分摊。1 = 关闭（退回单会话串行）
 let PAGE_SESSIONS = max(1, min(8, Int(env("PAGE_SESSIONS", "4")) ?? 4))
 let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
+/// 触控条留给答案芯片的宽度预算（pt）。整条约 1000pt，扣掉急停/⌖/箭头/状态位，
+/// 再留安全余量。超了系统会静默吞掉尾部条目，所以必须自己卡死。
+let TB_WIDTH = Double(env("TB_WIDTH_BUDGET", "520")) ?? 520
 let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
 let ECHO_CHECK = env("ECHO_CHECK", "0") == "1"   // v0.10.4 默认关：回显校验会误伤，答案优先
 let TB_OPTION_MAX = Int(env("TB_OPTION_MAX", "12")) ?? 12
@@ -1793,7 +1796,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     // 系统模态触控条不会自己横向滚动，条目多了会被折叠隐藏。
     // 所以自己分页：每页 TB_PAGE 个芯片，两头加 ◀ ▶ 手动翻。
     private var page = 0
-    private var pages: Int { max(1, (entries.count + TB_PAGE - 1) / TB_PAGE) }
+    private var pages: Int { max(1, (entries.count + TB_PAGE - 1) / TB_PAGE) }   // 仅用于日志
     private static let idPrev = NSTouchBarItem.Identifier("com.ekko.tbpage.prev")
     private static let idNext = NSTouchBarItem.Identifier("com.ekko.tbpage.next")
     private static let idRead = NSTouchBarItem.Identifier("com.ekko.tbpage.read")
@@ -1837,8 +1840,18 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         }
     }
 
-    private func rebuild() {
-        if page > pages - 1 { page = pages - 1 }
+    /// v0.10.6：给芯片估宽，跟 makeItemForIdentifier 里同一套算法。
+/// 系统模态触控条可用宽度有限，条目一多，尾部会被系统静默吞掉 ——
+/// 表现正是「答案写进了 tb_answers.json，屏幕上却没有」。
+private static func chipWidth(_ e: TBEntry) -> Double {
+    var text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
+    if let o = e.o, !o.isEmpty { text += " " + o }
+    if let f = e.f { text += f }
+    let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
+    return max(52.0, min(190.0, Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
+}
+
+private func rebuild() {
         if page < 0 { page = 0 }
         // 所有按钮一律压在左端：⌖ → ◀ → ▶，右端只放答案，不放任何按钮
         var ids: [NSTouchBarItem.Identifier] = []
@@ -1851,16 +1864,27 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             return
         }
         if PAGE_MODE { ids.append(Self.idStop); ids.append(Self.idRead) }   // 急停压最左，永远第一位
-        if pages > 1 {
-            if page > 0 { ids.append(Self.idPrev) }
-            if page < pages - 1 { ids.append(Self.idNext) }
+
+        // v0.10.6 窗口：page=0 永远是最新一页；◀ 往回翻历史，▶ 翻回来。
+        let window = max(1, TB_PAGE)
+        let end = max(0, entries.count - page * window)
+        let start = max(0, end - window)
+        var shown = start < end ? Array(entries[start..<end]) : []
+        // 宽度预算：从最新往回留，装不下的老芯片让位，绝不让最新的被系统吞掉
+        var used = 0.0
+        var keep: [TBEntry] = []
+        for e in shown.reversed() {
+            let w = Self.chipWidth(e) + 8
+            if !keep.isEmpty && used + w > TB_WIDTH { break }
+            keep.append(e); used += w
         }
-        let lo = page * TB_PAGE
-        let hi = min(lo + TB_PAGE, entries.count)
-        if lo < hi {
-            for e in entries[lo..<hi] {
-                ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
-            }
+        shown = keep.reversed()
+        let hasOlder = start > 0
+        let hasNewer = page > 0
+        if hasOlder || hasNewer { ids.append(Self.idPrev) }
+        if hasNewer { ids.append(Self.idNext) }
+        for e in shown {
+            ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
         }
         if PAGE_MODE { ids.append(Self.idStage) }   // 状态位永远压在最后一个 = 最右
         bar.defaultItemIdentifiers = ids
@@ -1868,13 +1892,13 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     }
 
     func nextPage() {
-        onMain { if self.page < self.pages - 1 { self.page += 1; self.refreshBar() } }
+        onMain { if self.page > 0 { self.page -= 1; self.refreshBar() } }   // ▶ 回到更新的一页
     }
     func prevPage() {
-        onMain { if self.page > 0 { self.page -= 1; self.refreshBar() } }
+        onMain { self.page += 1; self.refreshBar() }                        // ◀ 翻向更早
     }
     private func gotoLastPage() {
-        page = pages - 1
+        page = 0        // v0.10.6：0 = 最新一页
         rebuild()
     }
 
