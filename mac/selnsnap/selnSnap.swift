@@ -1856,7 +1856,7 @@ private static func chipWidth(_ e: TBEntry) -> Double {
     if let o = e.o, !o.isEmpty { text += " " + o }
     if let f = e.f { text += f }
     let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
-    return max(52.0, min(340.0, Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0)
+    return max(52.0, min(340.0, Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
 }
 
 private func rebuild() {
