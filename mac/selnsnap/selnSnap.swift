@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.3\n")
+    print(" 版本: 2026-11-29  build v0.10.4\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1112,7 +1112,7 @@ let TB_ESTOP_QUIT = env("TB_ESTOP_QUIT", "0") == "1"
 let PAGE_SESSIONS = max(1, min(8, Int(env("PAGE_SESSIONS", "4")) ?? 4))
 let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
 let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
-let ECHO_CHECK = env("ECHO_CHECK", "1") == "1"
+let ECHO_CHECK = env("ECHO_CHECK", "0") == "1"   // v0.10.4 默认关：回显校验会误伤，答案优先
 let TB_OPTION_MAX = Int(env("TB_OPTION_MAX", "12")) ?? 12
 let PAGE_JSONL = OUT_DIR.appendingPathComponent("answers.jsonl")
 
@@ -1250,7 +1250,7 @@ func buildBlocks(_ lines: [[PageNode]]) -> [PageBlock] {
     }
     // 无题号的块：长 → 材料（不参与作答）；短 → 页眉页脚之类
     for i in blocks.indices where blocks[i].num == nil {
-        blocks[i].isMaterial = blocks[i].text.count > 150
+        blocks[i].isMaterial = blocks[i].text.count > 600   // v0.10.4: 150→600，长题干小问不再被判成材料
     }
     // 顺序补题号，标 B 级
     var counter = 0
@@ -1283,8 +1283,9 @@ func hitBlock(_ blocks: [PageBlock], at p: CGPoint) -> (PageBlock?, String) {
         return (best, "in")
     }
     // 空白处：垂直最近
-    let cands = blocks.filter { !$0.isMaterial }
-    guard !cands.isEmpty else { return (nil, "?") }
+    var cands = blocks.filter { !$0.isMaterial }
+    // v0.10.4: 整页都是材料块（长阅读题）时，不再直接放弃，退而用材料块作答
+    if cands.isEmpty { cands = blocks }
     let byY = cands.min { a, b in
         let da = p.y < a.rect.minY ? a.rect.minY - p.y
                : (p.y > a.rect.maxY ? p.y - a.rect.maxY : 0)
@@ -1299,17 +1300,13 @@ func hitBlock(_ blocks: [PageBlock], at p: CGPoint) -> (PageBlock?, String) {
     return (b, "near")
 }
 
-/// 发送前的四道闸。任何一道不过就不给答案。
-/// 切块闸门。只保留硬指标：长度、视口裁切。
-/// 关键词白名单（下列/关于/应/哪…）已删除 —— 命中靠鼠标位置，
-/// 用九个词二次否决只会误杀判断题、填空题、简答题。
+/// 闸门已全部拆除（v0.10.4）。
+/// 历史上这里拦过四样：!短 / !长 / ~上裁 / ~下裁。
+/// 全拆的理由：命中来自鼠标落点 + 用户拖选的边界，本身就是精准的，
+/// 再拿长度和视口做二次否决只会误杀判断题、填空题、长材料题小问。
+/// 现在唯一还会打标记的是「读不到内容」（空块），那是运行错误，不是闸。
 func pageGate(_ b: PageBlock, viewport: CGRect) -> String? {
-    let n = b.text.count
-    if n < PAGE_MIN { return "!短" }
-    if n > PAGE_MAX { return "!长" }
-    // 视口裁切
-    if b.rect.minY < viewport.minY + PAGE_PAD { return "~上裁" }
-    if b.rect.maxY > viewport.maxY - PAGE_PAD { return "~下裁" }
+    _ = b; _ = viewport
     return nil
 }
 
