@@ -1960,7 +1960,7 @@ private func rebuild() {
         lab.maximumNumberOfLines = 1
         let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
         let w = max(52.0, min(340.0,
-                    Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0)
+                    Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
         lab.frame = NSRect(x: 0, y: 0, width: w, height: 30)
         it.view = lab
         return it
