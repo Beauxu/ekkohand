@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.9.0\n")
+    print(" 版本: 2026-11-29  build v0.9.1\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
