@@ -91,6 +91,9 @@ let SYS_PROMPT = """
 
 // ─────────────────────────── 工具 ───────────────────────────
 let workQueue = DispatchQueue(label: "selnSnap.work", qos: .userInitiated)
+// 读屏：串行、极快（几十毫秒）。串行是为了让每次点 ⌖ 读到的是它自己那一刻的
+// 鼠标位置，不会被下一次点击抢先改掉。
+let readQueue = DispatchQueue(label: "selnSnap.read", qos: .userInteractive)
 let stateLock = NSLock()
 var dragging = false          // 鼠标左键是否按住（拖选进行中）
 var lastHash: UInt64 = 0
