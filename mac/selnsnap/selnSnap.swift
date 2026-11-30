@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.7.5\n")
+    print(" 版本: 2026-11-29  build v0.8.0\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1340,51 +1340,47 @@ var lastPageHash: UInt64 = 0
 var lastPageTime: Double = 0
 
 /// 点「⌖」后执行：读屏 → 切块 → 命中 → 校验 → 上行 → 上触控条
-func pageReadAndAnswer() {
-    guard PAGE_MODE else { return }
-    guard let mp = mouseQuartz() else { return }
-    guard let root = frontmostWebRoot() else {
-        TBOut.shared.add(question: "", answer: "?", option: "读不到窗口")
-        return
+// ── 双保险第一路：有没有选区 ───────────────────────────────
+// 用户用鼠标拖选了一段文字（题干/选项），这是最可信的信号：
+// 他亲手框出来的东西，就是他想要答的那道题。
+func currentSelectionText() -> String? {
+    if let el = systemFocusedElement(), let s = readSelection(el), !s.isEmpty {
+        return s
     }
-    var nodes: [PageNode] = []
-    var budget = 6000
-    collectPageNodes(root, depth: 0, budget: &budget, out: &nodes)
-    if nodes.isEmpty {
-        TBOut.shared.add(question: "", answer: "?", option: "无文本")
-        log("[page] AX 读不到文本（页面可能是 canvas 或跨域 iframe）")
-        return
+    // 兜底：直接问前台 App 的 focused UI element
+    guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+    let ax = AXUIElementCreateApplication(app.processIdentifier)
+    var f: CFTypeRef?
+    if AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &f) == .success,
+       let raw = f, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+        if let s = readSelection(raw as! AXUIElement), !s.isEmpty { return s }
     }
-    let blocks = buildBlocks(pageLines(nodes))
-    let vf = CGDisplayBounds(CGMainDisplayID())
-    let (hit, how) = hitBlock(blocks, at: mp)
-    guard let b = hit, let n = b.num else {
-        TBOut.shared.add(question: "", answer: "?", option: "挪一下鼠标")
-        log("[page] 未命中题块 (鼠标 \(Int(mp.x)),\(Int(mp.y)))  块数=\(blocks.count)")
-        return
-    }
-    if let bad = pageGate(b, viewport: vf) {
-        TBOut.shared.add(question: "\(n).", answer: bad, option: "")
-        log("[page] 第 \(n) 题 拦截: \(bad)  长度=\(b.text.count)  命中=\(how)")
-        return
-    }
-    let body = pageBody(blocks, b)
+    return nil
+}
+
+/// 切块路和选区路最后都从这里出去，保证两条路口的闸、回显、落盘一致
+func deliver(num: Int?, body: String, grade: String, how: String) {
+    let n = num ?? 0
+    let tag = n > 0 ? "\(n)." : "·"
     let h = fnv1a(body)
     let now = Date().timeIntervalSince1970
     let isRetry = (h == lastPageHash && now - lastPageTime < 900)
                 || (body.prefix(40) == lastPageShow.prefix(40) && now - lastPageTime < 900)
 
-    log("[page] 第 \(n) 题 (\(b.grade)级, \(how), \(body.count)字)\(isRetry ? " 重试" : "") 上行")
+    log("[page] \(how) \(n > 0 ? "第 \(n) 题" : "无题号") (\(grade)级, \(body.count)字)\(isRetry ? " 重试" : "") 上行")
+    TBOut.shared.setStage("解")
+
     var ask = PAGE_RULES + "\n---\n" + body
     if isRetry { ask = PAGE_RULES + "\n这次是重试，请换一条解题路径复核。\n---\n" + body }
     let raw = askEkko(ask)
     if raw.isEmpty {
-        TBOut.shared.add(question: "\(n).", answer: "!", option: "无返回")
-        log("[page] 第 \(n) 题 上行无返回")
+        TBOut.shared.add(question: tag, answer: "!", option: "无返回", num: n)
+        TBOut.shared.setStage("!")
+        log("[page] \(how) 上行无返回")
         return
     }
     let (_, ans, opt, echo) = parsePaged(raw)
-    // 回显校验：模型看到的是不是我们发的那段
+
     var echoOK = true
     if ECHO_CHECK && !echo.isEmpty {
         let want = stripNoise(String(body.prefix(24)))
@@ -1392,7 +1388,6 @@ func pageReadAndAnswer() {
         let w12 = String(want.prefix(12)), g12 = String(got.prefix(12))
         echoOK = !w12.isEmpty && (w12 == g12 || w12.hasPrefix(g12) || g12.hasPrefix(w12))
     }
-    // 与上一次答案比对（重试分歧）
     var flag = ""
     if isRetry && !lastPageAns.isEmpty && lastPageAns != ans { flag = "!" }
     lastPageShow = body
@@ -1401,18 +1396,20 @@ func pageReadAndAnswer() {
     lastPageTime = now
 
     if !echoOK {
-        TBOut.shared.add(question: "\(n).", answer: "\(ans)?", option: opt, flag: "!回显")
-        log("[page] 第 \(n) 题 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
+        TBOut.shared.add(question: tag, answer: "\(ans)?", option: opt, flag: "!回显", num: n)
+        TBOut.shared.setStage("!")
+        log("[page] \(how) 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
     } else {
-        TBOut.shared.add(question: "\(n).", answer: ans,
+        TBOut.shared.add(question: tag, answer: ans,
                          option: String(opt.prefix(TB_OPTION_MAX)),
-                         flag: flag.isEmpty ? (b.grade == "B" ? "?" : "") : flag)
+                         flag: flag.isEmpty ? (grade == "B" ? "?" : "") : flag,
+                         num: n)
+        TBOut.shared.setStage("✓")
     }
 
-    // 全量落盘
     let rec: [String: Any] = [
         "t": ISO8601DateFormatter().string(from: Date()),
-        "n": n, "grade": b.grade, "hit": how,
+        "n": n, "grade": grade, "hit": how,
         "ans": ans, "opt": opt, "echo": echo, "echo_ok": echoOK,
         "retry": isRetry, "chars": body.count,
         "text": body
@@ -1428,6 +1425,55 @@ func pageReadAndAnswer() {
             try? (line + "\n").write(to: PAGE_JSONL, atomically: true, encoding: .utf8)
         }
     }
+}
+
+func pageReadAndAnswer() {
+    guard PAGE_MODE else { return }
+    TBOut.shared.setStage("读")
+
+    // ── 第一路：选区。有拖选就用拖选，它比切块准 ──
+    if let sel = currentSelectionText() {
+        let s = sel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= max(8, MIN_CHARS) {
+            log("[sel] 命中选区 \(s.count) 字，走高可信通道")
+            deliver(num: parseQNum(s), body: s, grade: "S", how: "选区")
+            return
+        }
+        if !s.isEmpty { log("[sel] 选区太短 \(s.count) 字，改走切块") }
+    }
+
+    // ── 第二路：鼠标所在题块 ──
+    guard let mp = mouseQuartz() else { TBOut.shared.setStage("!"); return }
+    guard let root = frontmostWebRoot() else {
+        TBOut.shared.add(question: "", answer: "?", option: "读不到窗口", num: 0)
+        TBOut.shared.setStage("!")
+        return
+    }
+    var nodes: [PageNode] = []
+    var budget = 6000
+    collectPageNodes(root, depth: 0, budget: &budget, out: &nodes)
+    if nodes.isEmpty {
+        TBOut.shared.add(question: "", answer: "?", option: "无文本", num: 0)
+        TBOut.shared.setStage("!")
+        log("[page] AX 读不到文本（页面可能是 canvas 或跨域 iframe）")
+        return
+    }
+    let blocks = buildBlocks(pageLines(nodes))
+    let vf = CGDisplayBounds(CGMainDisplayID())
+    let (hit, how) = hitBlock(blocks, at: mp)
+    guard let b = hit, let n = b.num else {
+        TBOut.shared.add(question: "", answer: "?", option: "挪一下鼠标", num: 0)
+        TBOut.shared.setStage("!")
+        log("[page] 未命中题块 (鼠标 \(Int(mp.x)),\(Int(mp.y)))  块数=\(blocks.count)")
+        return
+    }
+    if let bad = pageGate(b, viewport: vf) {
+        TBOut.shared.add(question: "\(n).", answer: bad, option: "", num: n)
+        TBOut.shared.setStage("!")
+        log("[page] 第 \(n) 题 拦截: \(bad)  长度=\(b.text.count)  命中=\(how)")
+        return
+    }
+    deliver(num: n, body: pageBody(blocks, b), grade: b.grade, how: how)
 }
 
 /// 探针：把当前屏幕上的切块全部打出来，用于考前核对
@@ -1484,16 +1530,17 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     // ── 条目管理 ──
     func add(question: String, answer: String,
-             option: String? = nil, flag: String? = nil) {
+             option: String? = nil, flag: String? = nil, num: Int? = nil) {
         onMain { self._add(question: question, answer: answer,
-                           option: option, flag: flag) }
+                           option: option, flag: flag, num: num) }
     }
 
     private func _add(question: String, answer: String,
-                      option: String? = nil, flag: String? = nil) {
+                      option: String? = nil, flag: String? = nil, num: Int? = nil) {
         guard available else { return }
         // 同一题再点一次 = 重试：更新已有芯片，不新增
-        if let last = entries.last, last.q == String(question.prefix(80)) {
+        let qKey = num.map { "n\($0)" } ?? String(question.prefix(80))
+        if let last = entries.last, last.q == qKey {
             var upd = last
             upd.a = answer
             upd.o = option.flatMap { $0.isEmpty ? nil : $0 }
@@ -1506,9 +1553,9 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             log("TouchBar: 第 \(last.n) 题 更新为 \(answer)")
             return
         }
-        let n = parseQNum(question) ?? (entries.last.map { $0.n + 1 } ?? 1)
+        let n = num ?? parseQNum(question) ?? (entries.last.map { $0.n + 1 } ?? 1)
         entries.append(TBEntry(seq: nextSeq, n: n, a: answer,
-                               q: String(question.prefix(80)),
+                               q: qKey,
                                ts: Date().timeIntervalSince1970,
                                o: option.flatMap { $0.isEmpty ? nil : $0 },
                                f: flag.flatMap { $0.isEmpty ? nil : $0 }))
@@ -1555,6 +1602,42 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     private static let idPrev = NSTouchBarItem.Identifier("com.ekko.tbpage.prev")
     private static let idNext = NSTouchBarItem.Identifier("com.ekko.tbpage.next")
     private static let idRead = NSTouchBarItem.Identifier("com.ekko.tbpage.read")
+    private static let idStage = NSTouchBarItem.Identifier("com.ekko.tbpage.stage")
+
+    // ── 状态位：最右端一个 30px 的小格子 ──
+    // ○ 待命  读 读题中  解 解题中  ✓ 出答案  ! 出错
+    private var stageCode = "○"
+    private var stageLabel: NSTextField?
+    private var stageTimer: Timer?
+
+    func setStage(_ s: String) { onMain { self._setStage(s) } }
+
+    private func _setStage(_ s: String) {
+        stageCode = s
+        if let l = stageLabel {
+            l.stringValue = s
+            l.textColor = Self.stageColor(s)
+        } else {
+            rebuild()
+            _present()
+        }
+        stageTimer?.invalidate(); stageTimer = nil
+        if s == "✓" || s == "!" {
+            stageTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+                self?._setStage("○")
+            }
+        }
+    }
+
+    private static func stageColor(_ s: String) -> NSColor {
+        switch s {
+        case "读": return .systemOrange
+        case "解": return .systemTeal
+        case "✓": return .systemGreen
+        case "!": return .systemRed
+        default:  return .tertiaryLabelColor
+        }
+    }
 
     private func rebuild() {
         if page > pages - 1 { page = pages - 1 }
@@ -1573,6 +1656,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
                 ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
             }
         }
+        if PAGE_MODE { ids.append(Self.idStage) }   // 状态位永远压在最后一个 = 最右
         bar.defaultItemIdentifiers = ids
         bar.principalItemIdentifier = nil
     }
@@ -1609,6 +1693,19 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         if id == Self.idPrev { return arrow(id, "◀", #selector(onPrev)) }
         if id == Self.idNext { return arrow(id, "▶", #selector(onNext)) }
         if id == Self.idRead { return arrow(id, "⌖", #selector(onRead)) }
+        if id == Self.idStage {
+            let it = NSCustomTouchBarItem(identifier: id)
+            let lab = NSTextField(labelWithString: stageCode)
+            lab.alignment = .center
+            lab.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+            lab.textColor = Self.stageColor(stageCode)
+            lab.backgroundColor = .clear
+            lab.lineBreakMode = .byClipping
+            lab.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
+            it.view = lab
+            stageLabel = lab
+            return it
+        }
         guard let seq = Int(id.rawValue.split(separator: ".").last ?? ""),
               let e = entries.first(where: { $0.seq == seq }) else { return nil }
         let it = NSCustomTouchBarItem(identifier: id)
@@ -2123,6 +2220,7 @@ NSWorkspace.shared.notificationCenter.addObserver(
         // 先清掉上一个进程可能留下的僵尸条，再重推自己的
         TBOut.shared.clearSlotThenPresent()
         TBOut.shared.startPin(TB_PIN)
+        TBOut.shared.setStage("○")
         // 退出时必须把槽位还回去，否则下一条就是灰的、按不动的
         for sig in [SIGINT, SIGTERM, SIGHUP] {
             signal(sig, SIG_IGN)
