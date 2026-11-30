@@ -851,7 +851,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.8.1\n")
+    print(" 版本: 2026-11-29  build v0.9.0\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1101,6 +1101,7 @@ func shortAnswer(_ raw: String) -> String {
 var PAGE_MODE = env("PAGE_MODE", "0") == "1"
 let PAGE_MIN = Int(env("PAGE_MIN_CHARS", "20")) ?? 20
 let PAGE_MAX = Int(env("PAGE_MAX_CHARS", "2500")) ?? 2500
+let PAGE_PARALLEL = max(1, min(9, Int(env("PAGE_PARALLEL", "5")) ?? 5))
 let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
 let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
 let ECHO_CHECK = env("ECHO_CHECK", "1") == "1"
@@ -1359,24 +1360,90 @@ func currentSelectionText() -> String? {
 }
 
 /// 切块路和选区路最后都从这里出去，保证两条路口的闸、回显、落盘一致
+// ── 并发池 ─────────────────────────────────────────────────
+// 读屏：串行、极快（几十毫秒），保证每次点 ⌖ 读到的是它自己的鼠标位置。
+// 上行：并发，最多 PAGE_PARALLEL 题同时在飞。你连点五个 ⌖，
+//       五个请求并行跑，谁先回来谁先占芯片，互不阻塞。
+let askQueue = DispatchQueue(label: "selnSnap.ask", qos: .userInitiated,
+                             attributes: .concurrent)
+
+let inflightLock = NSLock()
+var inflightKeys: Set<String> = []
+
+func inflightCount() -> Int {
+    inflightLock.lock(); defer { inflightLock.unlock() }
+    return inflightKeys.count
+}
+
+/// 领号。返回 (拿到没, 原因)
+/// 同一题重复点 ⌖ → dupe，不占名额、不重复计费
+/// 名额已满      → full，直接告诉你满
+func inflightBegin(_ key: String) -> (Bool, String) {
+    inflightLock.lock(); defer { inflightLock.unlock() }
+    if inflightKeys.contains(key) { return (false, "dupe") }
+    if inflightKeys.count >= PAGE_PARALLEL { return (false, "full") }
+    inflightKeys.insert(key)
+    return (true, "")
+}
+
+func inflightEnd(_ key: String) {
+    inflightLock.lock(); inflightKeys.remove(key); inflightLock.unlock()
+}
+
+func updateInflightStage() {
+    let c = inflightCount()
+    if c > 0 { TBOut.shared.setStage("解\(c)") } else { TBOut.shared.setStage("✓") }
+}
+
 func deliver(num: Int?, body: String, grade: String, how: String) {
     let n = num ?? 0
     let tag = n > 0 ? "\(n)." : "·"
     let h = fnv1a(body)
+    let key = "\(n)|\(h)"
+
+    let (got, why) = inflightBegin(key)
+    if !got {
+        if why == "dupe" {
+            log("[page] 第 \(n) 题已在解，忽略本次点击")
+            TBOut.shared.setStage("解\(inflightCount())")
+        } else {
+            log("[page] 并发已满 \(PAGE_PARALLEL)，第 \(n) 题未提交")
+            TBOut.shared.setStage("满")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { updateInflightStage() }
+        }
+        return
+    }
+
+    // 先占一个芯片位：立刻显示「3. …」，你一眼能看到这题已经在跑
+    TBOut.shared.add(question: tag, answer: "…", option: "", num: n)
+    updateInflightStage()
+    log("[page] \(how) 第 \(n) 题开始解 (在飞 \(inflightCount())/\(PAGE_PARALLEL), \(grade)级, \(body.count)字)")
+
+    askQueue.async {
+        defer { inflightEnd(key) }
+        resolve(num: n, tag: tag, body: body, grade: grade, how: how, key: key)
+    }
+}
+
+/// 真正的上行 + 四道闸 + 回显 + 落盘。跑在并发队列上。
+func resolve(num n: Int, tag: String, body: String, grade: String, how: String, key: String) {
+    let h = fnv1a(body)
+
+    // 重试判定要在锁里读，否则并发时 lastPage* 会被别的题改掉
+    stateLock.lock()
     let now = Date().timeIntervalSince1970
     let isRetry = (h == lastPageHash && now - lastPageTime < 900)
                 || (body.prefix(40) == lastPageShow.prefix(40) && now - lastPageTime < 900)
-
-    log("[page] \(how) \(n > 0 ? "第 \(n) 题" : "无题号") (\(grade)级, \(body.count)字)\(isRetry ? " 重试" : "") 上行")
-    TBOut.shared.setStage("解")
+    stateLock.unlock()
 
     var ask = PAGE_RULES + "\n---\n" + body
     if isRetry { ask = PAGE_RULES + "\n这次是重试，请换一条解题路径复核。\n---\n" + body }
+
     let raw = askEkko(ask)
     if raw.isEmpty {
         TBOut.shared.add(question: tag, answer: "!", option: "无返回", num: n)
-        TBOut.shared.setStage("!")
-        log("[page] \(how) 上行无返回")
+        DispatchQueue.main.async { updateInflightStage() }
+        log("[page] 第 \(n) 题 上行无返回")
         return
     }
     let (_, ans, opt, echo) = parsePaged(raw)
@@ -1388,30 +1455,32 @@ func deliver(num: Int?, body: String, grade: String, how: String) {
         let w12 = String(want.prefix(12)), g12 = String(got.prefix(12))
         echoOK = !w12.isEmpty && (w12 == g12 || w12.hasPrefix(g12) || g12.hasPrefix(w12))
     }
+
+    stateLock.lock()
     var flag = ""
     if isRetry && !lastPageAns.isEmpty && lastPageAns != ans { flag = "!" }
     lastPageShow = body
     lastPageAns = ans
     lastPageHash = h
     lastPageTime = now
+    stateLock.unlock()
 
     if !echoOK {
         TBOut.shared.add(question: tag, answer: "\(ans)?", option: opt, flag: "!回显", num: n)
-        TBOut.shared.setStage("!")
-        log("[page] \(how) 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
+        log("[page] 第 \(n) 题 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
     } else {
         TBOut.shared.add(question: tag, answer: ans,
                          option: String(opt.prefix(TB_OPTION_MAX)),
                          flag: flag.isEmpty ? (grade == "B" ? "?" : "") : flag,
                          num: n)
-        TBOut.shared.setStage("✓")
     }
+    DispatchQueue.main.async { updateInflightStage() }
 
     let rec: [String: Any] = [
         "t": ISO8601DateFormatter().string(from: Date()),
         "n": n, "grade": grade, "hit": how,
         "ans": ans, "opt": opt, "echo": echo, "echo_ok": echoOK,
-        "retry": isRetry, "chars": body.count,
+        "retry": isRetry, "chars": body.count, "parallel": PAGE_PARALLEL,
         "text": body
     ]
     if let d = try? JSONSerialization.data(withJSONObject: rec),
@@ -1426,6 +1495,7 @@ func deliver(num: Int?, body: String, grade: String, how: String) {
         }
     }
 }
+
 
 func pageReadAndAnswer() {
     guard PAGE_MODE else { return }
@@ -1623,18 +1693,20 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         stageTimer?.invalidate(); stageTimer = nil
         if s == "✓" || s == "!" {
             stageTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
-                self?._setStage("○")
+                let c = inflightCount()
+                self?._setStage(c > 0 ? "解\(c)" : "○")
             }
         }
     }
 
     private static func stageColor(_ s: String) -> NSColor {
+        if s.hasPrefix("解") { return .systemTeal }     // 解、解2、解5
         switch s {
         case "读": return .systemOrange
-        case "解": return .systemTeal
+        case "满": return .systemRed
         case "✓": return .systemGreen
         case "!": return .systemRed
-        default:  return .tertiaryLabelColor
+        default:  return .tertiaryLabelColor            // ○ 待命
         }
     }
 
@@ -1696,11 +1768,11 @@ final class TBOut: NSObject, NSTouchBarDelegate {
             let it = NSCustomTouchBarItem(identifier: id)
             let lab = NSTextField(labelWithString: stageCode)
             lab.alignment = .center
-            lab.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+            lab.font = NSFont.systemFont(ofSize: 12, weight: .bold)
             lab.textColor = Self.stageColor(stageCode)
             lab.backgroundColor = .clear
             lab.lineBreakMode = .byClipping
-            lab.frame = NSRect(x: 0, y: 0, width: 30, height: 30)
+            lab.frame = NSRect(x: 0, y: 0, width: 34, height: 30)
             it.view = lab
             stageLabel = lab
             return it
@@ -1729,8 +1801,15 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     @objc private func onPrev() { log("TouchBar: 点击 ◀ 上一页"); prevPage() }
     @objc private func onNext() { log("TouchBar: 点击 ▶ 下一页"); nextPage() }
     @objc private func onRead() {
-        log("TouchBar: 点击 ⌖ 开始读屏")
-        workQueue.async { pageReadAndAnswer() }
+        if inflightCount() >= PAGE_PARALLEL {
+            setStage("满")
+            log("TouchBar: 并发已满 \(PAGE_PARALLEL)，等一个回来再点")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { updateInflightStage() }
+            return
+        }
+        log("TouchBar: 点击 ⌖ 开始读屏  在飞 \(inflightCount())/\(PAGE_PARALLEL)")
+        setStage("读")
+        readQueue.async { pageReadAndAnswer() }
     }
 
     // ── 落盘 ──
@@ -1943,7 +2022,7 @@ let PERSIST_KEYS = [
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
     "TB", "TB_SECONDS", "TB_PIN", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
     "TB_PAGE", "SETTLE_MS", "ASK_RULES",
-    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_EDGE_PX",
+    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_PARALLEL", "PAGE_EDGE_PX",
     "PAGE_GAP_PX", "ECHO_CHECK", "TB_OPTION_MAX", "PAGE_RULES"
 ]
 
