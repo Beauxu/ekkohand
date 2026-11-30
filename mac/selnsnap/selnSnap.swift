@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.9.1\n")
+    print(" 版本: 2026-11-29  build v0.9.2\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1105,6 +1105,8 @@ var PAGE_MODE = env("PAGE_MODE", "0") == "1"
 let PAGE_MIN = Int(env("PAGE_MIN_CHARS", "20")) ?? 20
 let PAGE_MAX = Int(env("PAGE_MAX_CHARS", "2500")) ?? 2500
 let PAGE_PARALLEL = max(1, min(9, Int(env("PAGE_PARALLEL", "5")) ?? 5))
+// 急停是否直接退出进程。0=只刹车保留进程（默认），1=刹车并退出
+let TB_ESTOP_QUIT = env("TB_ESTOP_QUIT", "0") == "1"
 let PAGE_PAD = Double(env("PAGE_EDGE_PX", "20")) ?? 20
 let PAGE_GAP = Double(env("PAGE_GAP_PX", "60")) ?? 60
 let ECHO_CHECK = env("ECHO_CHECK", "1") == "1"
@@ -1370,6 +1372,14 @@ func currentSelectionText() -> String? {
 let askQueue = DispatchQueue(label: "selnSnap.ask", qos: .userInitiated,
                              attributes: .concurrent)
 
+// ── 急停 ──
+// halted=true 时：所有在飞的返回结果一律丢弃，不再上行，⌖ 失效。
+// 这是软件层面的"刹车"，网络请求本身无法中断，但结果不会落盘、不会上屏。
+var halted = false
+let haltLock = NSLock()
+func isHalted() -> Bool { haltLock.lock(); defer { haltLock.unlock() }; return halted }
+func setHalted(_ v: Bool) { haltLock.lock(); halted = v; haltLock.unlock() }
+
 let inflightLock = NSLock()
 var inflightKeys: Set<String> = []
 
@@ -1442,7 +1452,13 @@ func resolve(num n: Int, tag: String, body: String, grade: String, how: String, 
     var ask = PAGE_RULES + "\n---\n" + body
     if isRetry { ask = PAGE_RULES + "\n这次是重试，请换一条解题路径复核。\n---\n" + body }
 
+    if isHalted() { log("[page] 第 \(n) 题 已急停，丢弃"); return }
+
     let raw = askEkko(ask)
+    if isHalted() {
+        log("[page] 第 \(n) 题 急停后返回，丢弃不上屏")
+        return
+    }
     if raw.isEmpty {
         TBOut.shared.add(question: tag, answer: "!", option: "无返回", num: n)
         DispatchQueue.main.async { updateInflightStage() }
@@ -1676,6 +1692,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     private static let idNext = NSTouchBarItem.Identifier("com.ekko.tbpage.next")
     private static let idRead = NSTouchBarItem.Identifier("com.ekko.tbpage.read")
     private static let idStage = NSTouchBarItem.Identifier("com.ekko.tbpage.stage")
+    private static let idStop = NSTouchBarItem.Identifier("com.ekko.tbpage.stop")
 
     // ── 状态位：最右端一个 30px 的小格子 ──
     // ○ 待命  读 读题中  解 解题中  ✓ 出答案  ! 出错
@@ -1707,6 +1724,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         switch s {
         case "读": return .systemOrange
         case "满": return .systemRed
+        case "停": return .systemRed
         case "✓": return .systemGreen
         case "!": return .systemRed
         default:  return .tertiaryLabelColor            // ○ 待命
@@ -1718,7 +1736,15 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         if page < 0 { page = 0 }
         // 所有按钮一律压在左端：⌖ → ◀ → ▶，右端只放答案，不放任何按钮
         var ids: [NSTouchBarItem.Identifier] = []
-        if PAGE_MODE { ids.append(Self.idRead) }
+        if PAGE_MODE && isHalted() {
+            // 急停态：只剩一个恢复键和状态位。屏幕上不留任何答案。
+            ids.append(Self.idStop)
+            ids.append(Self.idStage)
+            bar.defaultItemIdentifiers = ids
+            bar.principalItemIdentifier = nil
+            return
+        }
+        if PAGE_MODE { ids.append(Self.idStop); ids.append(Self.idRead) }   // 急停压最左，永远第一位
         if pages > 1 {
             if page > 0 { ids.append(Self.idPrev) }
             if page < pages - 1 { ids.append(Self.idNext) }
@@ -1767,6 +1793,7 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         if id == Self.idPrev { return arrow(id, "◀", #selector(onPrev)) }
         if id == Self.idNext { return arrow(id, "▶", #selector(onNext)) }
         if id == Self.idRead { return arrow(id, "⌖", #selector(onRead)) }
+        if id == Self.idStop { return stopButton() }
         if id == Self.idStage {
             let it = NSCustomTouchBarItem(identifier: id)
             let lab = NSTextField(labelWithString: stageCode)
@@ -1801,9 +1828,69 @@ final class TBOut: NSObject, NSTouchBarDelegate {
         return it
     }
 
+    /// 急停键：常红，宽 46。按一下立刻刹车。
+    private func stopButton() -> NSTouchBarItem {
+        let it = NSCustomTouchBarItem(identifier: Self.idStop)
+        let b = NSButton(title: isHalted() ? "▶" : "■", target: self, action: #selector(onStop))
+        b.bezelStyle = .rounded
+        b.font = NSFont.systemFont(ofSize: 15, weight: .heavy)
+        b.frame = NSRect(x: 0, y: 0, width: 46, height: 30)
+        b.isBordered = true
+        b.isEnabled = true
+        b.refusesFirstResponder = true
+        b.setButtonType(.momentaryPushIn)
+        b.contentTintColor = isHalted() ? .systemGreen : .systemRed
+        it.view = b
+        stopRef = b
+        return it
+    }
+
+    private var stopRef: NSButton?
+
+    @objc private func onStop() { toggleHalt() }
+
+    /// 急停：丢弃所有在飞结果、擦掉芯片、撤下触控条。
+    /// 再按一次恢复（芯片历史已清，从空开始）。
+    func toggleHalt() {
+        onMain {
+            if isHalted() {
+                setHalted(false)
+                stopRef?.title = "■"
+                stopRef?.contentTintColor = .systemRed
+                log("TouchBar: 急停解除，恢复待命")
+                setStage("○")
+                refreshBar()
+                return
+            }
+            setHalted(true)
+            inflightLock.lock(); inflightKeys.removeAll(); inflightLock.unlock()
+            entries.removeAll()
+            nextSeq = 1
+            page = 0
+            save()
+            stopRef?.title = "▶"
+            stopRef?.contentTintColor = .systemGreen
+            log("TouchBar: 急停触发 — 在飞清零、芯片清空、答案全部撤下")
+            setStage("停")
+            refreshBar()          // 条上只剩 [▶] 和「停」，一个答案都不留
+            if TB_ESTOP_QUIT {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    log("TouchBar: 急停退出")
+                    self._dismiss()
+                    exit(0)
+                }
+            }
+        }
+    }
+
     @objc private func onPrev() { log("TouchBar: 点击 ◀ 上一页"); prevPage() }
     @objc private func onNext() { log("TouchBar: 点击 ▶ 下一页"); nextPage() }
     @objc private func onRead() {
+        if isHalted() {
+            log("TouchBar: 已急停，⌖ 无效")
+            setStage("停")
+            return
+        }
         if inflightCount() >= PAGE_PARALLEL {
             setStage("满")
             log("TouchBar: 并发已满 \(PAGE_PARALLEL)，等一个回来再点")
@@ -2025,7 +2112,7 @@ let PERSIST_KEYS = [
     // 触控条三个开关必须烤进 plist，否则后台模式等于没开触控条
     "TB", "TB_SECONDS", "TB_PIN", "TB_MAX", "AGENT_LOG", "TB_LABEL_MAX", "ANSWER_MODE",
     "TB_PAGE", "SETTLE_MS", "ASK_RULES",
-    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_PARALLEL", "PAGE_EDGE_PX",
+    "PAGE_MODE", "PAGE_MIN_CHARS", "PAGE_MAX_CHARS", "PAGE_PARALLEL", "TB_ESTOP_QUIT", "PAGE_EDGE_PX",
     "PAGE_GAP_PX", "ECHO_CHECK", "TB_OPTION_MAX", "PAGE_RULES"
 ]
 
