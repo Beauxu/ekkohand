@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.2\n")
+    print(" 版本: 2026-11-29  build v0.10.3\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1118,7 +1118,8 @@ let PAGE_JSONL = OUT_DIR.appendingPathComponent("answers.jsonl")
 
 /// 上行给模型看的格式约定。四个字段用 | 分隔，第二个校验用第四个（回显）。
 let PAGE_RULES = env("PAGE_RULES",
-    "【答题器·整页】你只输出一行，字段用竖线分隔，格式严格为：\n"
+    "【答题器·整页】严格按 skill「exam-answer-format」作答（该 skill 已装载则以其为准）。\n"
+  + "输出一行，字段用竖线分隔，格式严格为：\n"
   + "题号|答案|选项原文|回显\n"
   + "题号=题干开头的数字；回显=题干前12个字，原样照抄，一个字都不许改。\n"
   + "「答案」和「选项原文」按下面两种情况写：\n"
@@ -1355,9 +1356,31 @@ func pageBody(_ blocks: [PageBlock], _ b: PageBlock) -> String {
 }
 
 /// 解析模型回包：题号|答案|选项|回显
-func parsePaged(_ raw: String) -> (num: Int?, ans: String, opt: String, echo: String) {
+/// 把模型的各种走样输出压回 `题号|答案|选项原文|回显` 的形状。
+/// 只做形态修正，不改内容：全角竖线、加粗、代码围栏、前缀标签、多余空行。
+func normalizePaged(_ raw: String) -> String {
     var s = raw.replacingOccurrences(of: "```", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+    s = s.replacingOccurrences(of: "｜", with: "|")
+    s = s.replacingOccurrences(of: "**", with: "")
+    s = s.replacingOccurrences(of: "＊", with: "")
+    s = s.replacingOccurrences(of: "\u{00A0}", with: " ")
+    // 去掉行首标签：答案：/答：/题号：/解答：/输出：
+    let labels = ["题号：", "题号:", "答案：", "答案:", "答：", "答:", "解答：", "解答:", "输出：", "输出:", "结果：", "结果:"]
+    var changed = true
+    while changed {
+        changed = false
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        for l in labels where t.hasPrefix(l) {
+            s = String(t.dropFirst(l.count)); changed = true
+        }
+    }
+    // 多个连续竖线压成一个（模型有时打 `3||C|...`）
+    while s.contains("||") { s = s.replacingOccurrences(of: "||", with: "|") }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func parsePaged(_ raw: String) -> (num: Int?, ans: String, opt: String, echo: String) {
+    var s = normalizePaged(raw)
     if let nl = s.firstIndex(of: "\n") { s = String(s[..<nl]) }
     let f = s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     guard f.count >= 2 else {
