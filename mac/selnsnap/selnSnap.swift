@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.1\n")
+    print(" 版本: 2026-11-29  build v0.10.2\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1120,10 +1120,23 @@ let PAGE_JSONL = OUT_DIR.appendingPathComponent("answers.jsonl")
 let PAGE_RULES = env("PAGE_RULES",
     "【答题器·整页】你只输出一行，字段用竖线分隔，格式严格为：\n"
   + "题号|答案|选项原文|回显\n"
-  + "例：3|C|受理后六十日内作出决定|下列关于行政复议\n"
-  + "题号=题干开头的数字；答案=单选一个字母、多选连写、判断写「对」或「错」；\n"
-  + "选项原文=你选中的那个选项的完整文字，不超过30字，判断题写「正确」或「错误」；\n"
-  + "回显=题干前12个字，原样照抄，一个字都不许改。\n"
+  + "题号=题干开头的数字；回显=题干前12个字，原样照抄，一个字都不许改。\n"
+  + "「答案」和「选项原文」按下面两种情况写：\n"
+  + "  (甲) 材料里有选项（A. B. C. D. / ①②③④）：\n"
+  + "      答案=所选字母，单选一个，多选连写（如 ACD）；\n"
+  + "      选项原文=所选选项的完整文字，不超过30字。\n"
+  + "      例：3|C|受理后六十日内作出决定|下列关于行政复议\n"
+  + "  (乙) 材料里没有选项，或选项被切掉了：\n"
+  + "      仍然必须作答。答案=直接写出结论本身，不超过40字\n"
+  + "      （判断题写「对」或「错」；填空题写该填的内容；\n"
+  + "        简答/主观题写要点，分号隔开，最多三条）；\n"
+  + "      选项原文位置写一个减号 -。\n"
+  + "      例：7|对|-|该做法符合规定的\n"
+  + "      例：9|六十日|-|公民认为行政行为侵\n"
+  + "      例：12|应当先申请行政复议；复议机关为上一级主管部门|-|某公司不服处罚决\n"
+  + "硬规矩：只有题干也必须给出答案。\n"
+  + "禁止输出「缺选项」「无法作答」「请提供选项」「信息不足」这类话——\n"
+  + "题干本身就是题目，选项只是形式。凭题干照样能定结论。\n"
   + "不解释、不寒暄、不加 Markdown、不换行。")
 
 struct PageNode { let text: String; let rect: CGRect }
@@ -1300,13 +1313,44 @@ func pageGate(_ b: PageBlock, viewport: CGRect) -> String? {
 }
 
 /// 上行主体：材料块 + 本题
+/// 判断一段文字里有没有选项（A./A、/A．/①②③ 都算）
+func looksLikeOptions(_ t: String) -> Bool {
+    let head = String(t.prefix(120))
+    let a = head.contains("A.") || head.contains("A、") || head.contains("A．") || head.contains("A ")
+    let b = head.contains("B.") || head.contains("B、") || head.contains("B．")
+    return (a && b) || (head.contains("①") && head.contains("②"))
+}
+
+/// 组上行正文：材料 + 本题。
+/// 选项如果被切到下一块（没有题号、以 A. 开头），拉回来接在后面。
 func pageBody(_ blocks: [PageBlock], _ b: PageBlock) -> String {
     var parts: [String] = []
-    if let i = blocks.firstIndex(where: { $0.rect == b.rect && $0.num == b.num }), i > 0 {
-        let prev = blocks[i - 1]
-        if prev.isMaterial { parts.append("【材料】\n" + prev.text) }
+    var i = 0
+    if let idx = blocks.firstIndex(where: { $0.rect == b.rect && $0.num == b.num }) {
+        i = idx
+        if idx > 0 {
+            let prev = blocks[idx - 1]
+            if prev.isMaterial { parts.append("【材料】\n" + prev.text) }
+        }
     }
     parts.append(b.text)
+
+    // 选项外挂：本题没选项，但紧接着的下一块以选项开头 → 接上
+    if !looksLikeOptions(b.text) {
+        var k = i + 1
+        var taken = 0
+        while k < blocks.count && taken < 2 {
+            let nb = blocks[k]
+            if nb.isMaterial { break }
+            let t = nb.text
+            guard looksLikeOptions(t) || (t.hasPrefix("A.") || t.hasPrefix("A、") || t.hasPrefix("①")) else { break }
+            // 下一块如果自带题号且不是选项，说明已经是下一题了
+            parts.append(t)
+            taken += 1
+            k += 1
+            if looksLikeOptions(parts.joined(separator: "\n")) { break }
+        }
+    }
     return parts.joined(separator: "\n\n")
 }
 
