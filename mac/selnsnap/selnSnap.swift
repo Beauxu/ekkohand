@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.6\n")
+    print(" 版本: 2026-11-29  build v0.10.7\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1556,16 +1556,23 @@ func resolve(num n: Int, tag: String, body: String, grade: String, how: String, 
         log("[page] 第 \(n) 题 上行无返回")
         return
     }
-    var (_, ans0, opt, echo) = parsePaged(raw)
-    // v0.10.5 兜底：模型回了内容但解析不出答案，就把原文首行当前 40 字顶上，
-    // 宁可显示粗糙也绝不上一条空芯片。
-    var ans = ans0.trimmingCharacters(in: .whitespacesAndNewlines)
-    if ans.isEmpty {
-        let firstLine = raw.split(separator: "\n").first.map(String.init) ?? raw
-        ans = String(firstLine.trimmingCharacters(in: .whitespaces).prefix(40))
-        log("[page] 第 \(n) 题 解析为空，退回原文: \(ans)")
+    // ── v0.10.7：不再解析、不再筛选。会话输出什么，触控条就显示什么。──
+    // 唯一做的整理：换行压成空格、连续空白压成一个、去掉首尾空。
+    // 这是显示层必要处理，不改变内容，不判断对错，不丢弃字段，
+    // 不校验回显，不打问号，不截短。
+    func flatten(_ t: String) -> String {
+        var out = t.replacingOccurrences(of: "\r", with: "\n")
+        out = out.split(separator: "\n", omittingEmptySubsequences: false)
+                 .map { $0.trimmingCharacters(in: .whitespaces) }
+                 .filter { !$0.isEmpty }
+                 .joined(separator: "  ")
+        while out.contains("  ") { out = out.replacingOccurrences(of: "  ", with: " ") }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    _ = ans0
+    let ans = flatten(raw)
+    let opt = ""
+    let echo = ""
+    log("[page] 第 \(n) 题 原文直上屏 \(ans.count) 字: \(String(ans.prefix(60)))")
 
     var echoOK = true
     if ECHO_CHECK && !echo.isEmpty {
@@ -1577,16 +1584,17 @@ func resolve(num n: Int, tag: String, body: String, grade: String, how: String, 
 
     stateLock.lock()
     var flag = ""
-    if isRetry && !lastPageAns.isEmpty && lastPageAns != ans { flag = "!" }
+    // v0.10.7：重试分歧也不再打「!」，答案原样显示
+    _ = isRetry
     lastPageShow = body
     lastPageAns = ans
     lastPageHash = h
     lastPageTime = now
     stateLock.unlock()
 
-    if !echoOK {
+    if false {
+        // v0.10.7：回显分支停用，永远走直上屏
         TBOut.shared.add(question: tag, answer: "\(ans)?", option: opt, flag: "!回显", num: n)
-        log("[page] 第 \(n) 题 回显不符: 期望「\(String(body.prefix(12)))」 收到「\(echo)」")
     } else {
         TBOut.shared.add(question: tag, answer: ans,
                          option: String(opt.prefix(TB_OPTION_MAX)),
@@ -1848,7 +1856,7 @@ private static func chipWidth(_ e: TBEntry) -> Double {
     if let o = e.o, !o.isEmpty { text += " " + o }
     if let f = e.f { text += f }
     let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
-    return max(52.0, min(190.0, Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
+    return max(52.0, min(340.0, Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0)
 }
 
 private func rebuild() {
@@ -1951,8 +1959,8 @@ private func rebuild() {
         lab.lineBreakMode = .byTruncatingTail
         lab.maximumNumberOfLines = 1
         let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
-        let w = max(52.0, min(190.0,
-                    Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
+        let w = max(52.0, min(340.0,
+                    Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0)
         lab.frame = NSRect(x: 0, y: 0, width: w, height: 30)
         it.view = lab
         return it
