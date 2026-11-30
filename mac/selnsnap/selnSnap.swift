@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.4\n")
+    print(" 版本: 2026-11-29  build v0.10.5\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1553,7 +1553,16 @@ func resolve(num n: Int, tag: String, body: String, grade: String, how: String, 
         log("[page] 第 \(n) 题 上行无返回")
         return
     }
-    let (_, ans, opt, echo) = parsePaged(raw)
+    var (_, ans0, opt, echo) = parsePaged(raw)
+    // v0.10.5 兜底：模型回了内容但解析不出答案，就把原文首行当前 40 字顶上，
+    // 宁可显示粗糙也绝不上一条空芯片。
+    var ans = ans0.trimmingCharacters(in: .whitespacesAndNewlines)
+    if ans.isEmpty {
+        let firstLine = raw.split(separator: "\n").first.map(String.init) ?? raw
+        ans = String(firstLine.trimmingCharacters(in: .whitespaces).prefix(40))
+        log("[page] 第 \(n) 题 解析为空，退回原文: \(ans)")
+    }
+    _ = ans0
 
     var echoOK = true
     if ECHO_CHECK && !echo.isEmpty {
@@ -1714,24 +1723,33 @@ final class TBOut: NSObject, NSTouchBarDelegate {
 
     private func _add(question: String, answer: String,
                       option: String? = nil, flag: String? = nil, num: Int? = nil) {
-        guard available else { return }
-        // 同一题再点一次 = 重试：更新已有芯片，不新增
+        guard available else {
+            log("TouchBar: 不可用，答案「\(answer)」未上屏（第 \(num ?? 0) 题）")
+            return
+        }
+        // v0.10.5：同一题号在任意位置都就地替换，不再只看最后一条。
+        // 历史 bug：占位「…」在 n2，之后 n3 又插了一条，n2 的答案回来时
+        // entries.last 已经不是 n2，于是新开一条把旧的「…」永远留在屏上。
         let qKey = num.map { "n\($0)" } ?? String(question.prefix(80))
-        if let last = entries.last, last.q == qKey {
-            var upd = last
-            upd.a = answer
+        // 答案为空时绝不写空芯片：退化成原文前 20 字，至少让人看见东西
+        let safeA = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? String(question.prefix(20)) : answer
+        if let idx = entries.lastIndex(where: { $0.q == qKey }) {
+            var upd = entries[idx]
+            upd.a = safeA
             upd.o = option.flatMap { $0.isEmpty ? nil : $0 }
             upd.f = flag.flatMap { $0.isEmpty ? nil : $0 }
-            entries[entries.count - 1] = upd
+            upd.ts = Date().timeIntervalSince1970
+            entries[idx] = upd
             save()
             gotoLastPage()
             refreshBar()
             scheduleDismiss()
-            log("TouchBar: 第 \(last.n) 题 更新为 \(answer)")
+            log("TouchBar: 第 \(upd.n) 题 更新为 \(safeA)（第 \(idx + 1)/\(entries.count) 条）")
             return
         }
         let n = num ?? parseQNum(question) ?? (entries.last.map { $0.n + 1 } ?? 1)
-        entries.append(TBEntry(seq: nextSeq, n: n, a: answer,
+        entries.append(TBEntry(seq: nextSeq, n: n, a: safeA,
                                q: qKey,
                                ts: Date().timeIntervalSince1970,
                                o: option.flatMap { $0.isEmpty ? nil : $0 },
