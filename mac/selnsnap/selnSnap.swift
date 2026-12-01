@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.8\n")
+    print(" 版本: 2026-11-29  build v0.10.9\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1922,6 +1922,7 @@ private func rebuild() {
         b.refusesFirstResponder = true
         b.setButtonType(.momentaryPushIn)
         it.view = b
+        it.visibilityPriority = .high
         return it
     }
 
@@ -1942,6 +1943,7 @@ private func rebuild() {
             lab.lineBreakMode = .byClipping
             lab.frame = NSRect(x: 0, y: 0, width: 34, height: 30)
             it.view = lab
+            it.visibilityPriority = .low   // 状态位最先让位
             stageLabel = lab
             return it
         }
@@ -1959,10 +1961,15 @@ private func rebuild() {
         lab.lineBreakMode = .byTruncatingTail
         lab.maximumNumberOfLines = 1
         let cjk = text.unicodeScalars.filter { $0.value > 0x2E80 }.count
-        let w = max(52.0, min(340.0,
+        let w = max(60.0, min(340.0,
                     Double(cjk) * 14.0 + Double(text.count - cjk) * 8.0 + 18.0))
-        lab.frame = NSRect(x: 0, y: 0, width: w, height: 30)
+        lab.translatesAutoresizingMaskIntoConstraints = false
+        lab.widthAnchor.constraint(equalToConstant: w).isActive = true
+        lab.heightAnchor.constraint(equalToConstant: 30).isActive = true
         it.view = lab
+        // v0.10.9：宽度不够时系统会隐藏条目而不是截断。
+        // 把答案芯片的可见优先级顶到最高，保证被隐藏的永远是按钮，不是答案。
+        it.visibilityPriority = .high
         return it
     }
 
