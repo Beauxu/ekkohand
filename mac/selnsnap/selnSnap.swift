@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.9\n")
+    print(" 版本: 2026-11-29  build v0.10.10\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -1851,6 +1851,13 @@ final class TBOut: NSObject, NSTouchBarDelegate {
     /// v0.10.6：给芯片估宽，跟 makeItemForIdentifier 里同一套算法。
 /// 系统模态触控条可用宽度有限，条目一多，尾部会被系统静默吞掉 ——
 /// 表现正是「答案写进了 tb_answers.json，屏幕上却没有」。
+/// v0.10.10：系统按 identifier 缓存条目视图，同 ID 永不重建。
+/// ID 里必须带内容指纹 —— 答案一变 ID 就变，屏幕才真的刷新。
+private static func chipID(_ e: TBEntry) -> NSTouchBarItem.Identifier {
+    let sig = fnv1a(e.a + "|" + (e.o ?? "") + "|" + (e.f ?? ""))
+    return NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)_\(sig)")
+}
+
 private static func chipWidth(_ e: TBEntry) -> Double {
     var text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
     if let o = e.o, !o.isEmpty { text += " " + o }
@@ -1891,9 +1898,7 @@ private func rebuild() {
         let hasNewer = page > 0
         if hasOlder || hasNewer { ids.append(Self.idPrev) }
         if hasNewer { ids.append(Self.idNext) }
-        for e in shown {
-            ids.append(NSTouchBarItem.Identifier("com.ekko.tb.\(e.seq)"))
-        }
+        for e in shown { ids.append(Self.chipID(e)) }
         if PAGE_MODE { ids.append(Self.idStage) }   // 状态位永远压在最后一个 = 最右
         bar.defaultItemIdentifiers = ids
         bar.principalItemIdentifier = nil
@@ -1947,7 +1952,9 @@ private func rebuild() {
             stageLabel = lab
             return it
         }
-        guard let seq = Int(id.rawValue.split(separator: ".").last ?? ""),
+        let tail = String(id.rawValue.split(separator: ".").last ?? "")
+        let seqStr = tail.split(separator: "_").first.map(String.init) ?? tail
+        guard let seq = Int(seqStr),
               let e = entries.first(where: { $0.seq == seq }) else { return nil }
         let it = NSCustomTouchBarItem(identifier: id)
         var text = e.n > 0 ? "\(e.n). \(e.a)" : e.a
@@ -2549,7 +2556,7 @@ if !EKKO_URL.isEmpty {
 
 _ = ensureTrusted()
 if PAGE_MODE { TB_ON = true }
-if TB_ON { TBOut.shared.setup() }
+if TB_ON { TBOut.shared.setup(); TBOut.shared.startPin(TB_PIN) }
 if PAGE_MODE {
     // present 交给下面的 clearSlotThenPresent：先清僵尸槽位再推，避免按不动
     log("整页模式已开：鼠标停在题上 → 点触控条左端「⌖」→ 答案落芯片")
