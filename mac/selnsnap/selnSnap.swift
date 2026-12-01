@@ -854,7 +854,7 @@ func runChecks() -> Int32 {
     }
 
     print("\n\(line)\n selnSnap 全链路自检\n\(line)")
-    print(" 版本: 2026-11-29  build v0.10.7\n")
+    print(" 版本: 2026-11-29  build v0.10.8\n")
 
     // 1 辅助功能
     let trusted = AXIsProcessTrusted()
@@ -2069,8 +2069,19 @@ private func rebuild() {
     private var beatTimer: Timer?
     private var beatCount = 0
 
-    /// 常亮：前台 App 一变，系统模态条就被顶掉，这里无条件重推一次
-    func reassert() { onMain { self._present(force: true) } }
+    private var lastReassert: Double = 0
+    /// 常亮：前台 App 一变，系统模态条可能被顶掉，这里重推一次。
+    /// v0.10.8：去抖 1.2 秒。切一次 App 只推一次，
+    /// 不再出现一秒内十几次 present + 清槽位的风暴 —— 那个风暴
+    /// 会把刚上屏的答案一起冲掉。
+    func reassert() {
+        onMain {
+            let now = Date().timeIntervalSince1970
+            if now - self.lastReassert < 1.2 { return }
+            self.lastReassert = now
+            self._present(force: true)
+        }
+    }
 
     /// 系统模态条是"全局唯一槽位"。上一个进程（比如 --tb-debug 跑完退出）
     /// 没调 dismiss 就走，槽位里会留一条渲染缓存：看得见、按不动、全灰。
@@ -2104,17 +2115,17 @@ private func rebuild() {
     /// 装两个定时器：2 秒看门狗（发现 presented=false 就重推）+ 60 秒心跳日志
     func startPin(_ on: Bool) {
         onMain {
+            if on && self.pinTimer != nil { return }   // v0.10.8 幂等
             self.pinTimer?.invalidate(); self.pinTimer = nil
             self.beatTimer?.invalidate(); self.beatTimer = nil
             guard on else { return }
-            self.pinTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self.pinTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
                 guard let s = self else { return }
                 if !s.presented { s._present(force: true) }
             }
             self.beatTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
                 guard let s = self else { return }
                 s.beatCount += 1
-                s._present(force: true)          // 顺手压一下，防系统悄悄收走
                 log("TouchBar: 心跳 \(s.beatCount)m  条目=\(s.bar.defaultItemIdentifiers.count)  presented=\(s.presented)")
             }
             log("TouchBar: 常亮已开（看门狗 2s / 心跳 60s）")
@@ -2566,9 +2577,9 @@ NSWorkspace.shared.notificationCenter.addObserver(
 ) { _ in
     installAXObserver()
     if TB_ON {
-        // 先清掉上一个进程可能留下的僵尸条，再重推自己的
-        TBOut.shared.clearSlotThenPresent()
-        TBOut.shared.startPin(TB_PIN)
+        // v0.10.8：切 App 时绝不再 dismiss 清槽位 —— 那会把已经显示的
+        // 答案一起冲掉。只做一次温和重推，pin 定时器已在跑就不再重建。
+        TBOut.shared.reassert()
         TBOut.shared.setStage("○")
         // 退出时必须把槽位还回去，否则下一条就是灰的、按不动的
         for sig in [SIGINT, SIGTERM, SIGHUP] {
@@ -2586,7 +2597,7 @@ NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { _ in
             guard TB_PIN else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { TBOut.shared.reassert() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { TBOut.shared.reassert() }
         }
     }
 }
